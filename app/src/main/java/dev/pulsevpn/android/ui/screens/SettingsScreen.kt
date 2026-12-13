@@ -23,6 +23,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
@@ -42,6 +44,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.pulsevpn.android.BuildConfig
+import dev.pulsevpn.android.engine.UpdateInfo
 import dev.pulsevpn.android.model.AccentTheme
 import dev.pulsevpn.android.model.AppSettings
 import dev.pulsevpn.android.model.DnsMode
@@ -54,11 +58,15 @@ import dev.pulsevpn.android.ui.theme.accentSwatchColor
 fun SettingsScreen(
     settings: AppSettings,
     lastConfigJson: String,
+    updateInfo: UpdateInfo?,
+    busyAction: String?,
     onUpdateSettings: (reconnectIfActive: Boolean, (AppSettings) -> AppSettings) -> Unit,
     onSelectAccent: (AccentTheme) -> Unit,
     onToggleDarkTheme: () -> Unit,
     onExportProfile: (includeSubs: Boolean) -> Unit,
-    onImportProfile: (includeSubs: Boolean) -> Unit
+    onImportProfile: (includeSubs: Boolean) -> Unit,
+    onCheckUpdates: () -> Unit,
+    onOpenUrl: (String) -> Unit
 ) {
     val p = LocalPulsePalette.current
     var directDnsText by remember(settings.directDns) { mutableStateOf(settings.directDns) }
@@ -428,7 +436,7 @@ fun SettingsScreen(
             }
         }
 
-        // 5. Ядро и отладка конфига
+        // 5. Ядро, обновления и отладка конфига
         item {
             GlassCard {
                 Row(
@@ -441,7 +449,14 @@ fun SettingsScreen(
                             .weight(1f)
                             .padding(end = 10.dp)
                     ) {
-                        Text("Ядро PulseVPN", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = p.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            "PulseVPN v${BuildConfig.VERSION_NAME}",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = p.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                         Text(
                             "sing-box 1.14.9 · hev-socks5-tunnel 2.21.0",
                             fontSize = 10.sp,
@@ -470,6 +485,87 @@ fun SettingsScreen(
                                 softWrap = false
                             )
                         }
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(CircleShape)
+                        .background(p.cardSubtle)
+                        .border(1.dp, p.border, CircleShape)
+                        .clickable(enabled = busyAction != "update") { onCheckUpdates() }
+                        .padding(vertical = 9.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, tint = p.textPrimary, modifier = Modifier.size(15.dp))
+                        Text(
+                            if (busyAction == "update") "Проверка GitHub Releases..." else "Проверить обновления",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = p.textPrimary,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+
+                if (updateInfo != null) {
+                    Spacer(Modifier.height(10.dp))
+                    if (updateInfo.hasUpdate) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(p.accentSoft)
+                                .border(1.dp, p.accentBorder, RoundedCornerShape(14.dp))
+                                .padding(12.dp)
+                        ) {
+                            Text(
+                                "Доступно обновление v${updateInfo.latestVersion}",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = p.accentText
+                            )
+                            if (updateInfo.notes.isNotBlank()) {
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    updateInfo.notes.take(220),
+                                    fontSize = 11.sp,
+                                    color = p.textSecondary
+                                )
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(CircleShape)
+                                    .background(p.accent)
+                                    .clickable { onOpenUrl(updateInfo.apkDownloadUrl ?: updateInfo.releaseUrl) }
+                                    .padding(vertical = 9.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Icon(Icons.Rounded.SystemUpdate, contentDescription = null, tint = p.accentFg, modifier = Modifier.size(15.dp))
+                                    Text(
+                                        "Скачать APK v${updateInfo.latestVersion}",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = p.accentFg,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        Text(
+                            "Установлена актуальная версия v${updateInfo.currentVersion}.",
+                            fontSize = 11.sp,
+                            color = p.textSecondary
+                        )
                     }
                 }
 

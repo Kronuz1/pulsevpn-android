@@ -1,5 +1,7 @@
 package dev.pulsevpn.android.ui.screens
 
+import android.util.LruCache
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,12 +17,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Download
@@ -32,6 +36,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -40,11 +45,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.graphics.drawable.toBitmap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import dev.pulsevpn.android.data.RoutingPresets
 import dev.pulsevpn.android.engine.RuleSetManager
 import dev.pulsevpn.android.model.AppSettings
@@ -479,6 +490,8 @@ fun RoutingScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
+                    AppIconBadge(packageName = app.packageName)
+                    Spacer(Modifier.width(10.dp))
                     Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -629,6 +642,57 @@ fun RoutingScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+private val appIconCache = LruCache<String, ImageBitmap>(180)
+
+@Composable
+private fun AppIconBadge(packageName: String) {
+    val p = LocalPulsePalette.current
+    val context = LocalContext.current
+    var bitmap by remember(packageName) { mutableStateOf(appIconCache.get(packageName)) }
+
+    LaunchedEffect(packageName) {
+        if (bitmap == null) {
+            val loaded = withContext(Dispatchers.IO) {
+                runCatching {
+                    val drawable = context.packageManager.getApplicationIcon(packageName)
+                    drawable.toBitmap(width = 72, height = 72).asImageBitmap()
+                }.getOrNull()
+            }
+            if (loaded != null) {
+                appIconCache.put(packageName, loaded)
+                bitmap = loaded
+            }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .size(36.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(p.cardSubtle)
+            .border(1.dp, p.border, RoundedCornerShape(10.dp)),
+        contentAlignment = Alignment.Center
+    ) {
+        val bmp = bitmap
+        if (bmp != null) {
+            Image(
+                bitmap = bmp,
+                contentDescription = null,
+                modifier = Modifier
+                    .size(30.dp)
+                    .clip(RoundedCornerShape(8.dp))
+            )
+        } else {
+            Icon(
+                Icons.Rounded.Apps,
+                contentDescription = null,
+                tint = p.textSecondary,
+                modifier = Modifier.size(18.dp)
+            )
         }
     }
 }

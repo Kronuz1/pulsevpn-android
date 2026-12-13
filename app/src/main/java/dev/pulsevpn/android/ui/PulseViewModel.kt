@@ -7,6 +7,8 @@ import androidx.lifecycle.viewModelScope
 import dev.pulsevpn.android.PulseApp
 import dev.pulsevpn.android.data.RuAppDetector
 import dev.pulsevpn.android.engine.RuleSetManager
+import dev.pulsevpn.android.engine.UpdateChecker
+import dev.pulsevpn.android.engine.UpdateInfo
 import dev.pulsevpn.android.model.AccentTheme
 import dev.pulsevpn.android.model.AppSettings
 import dev.pulsevpn.android.model.AppTunnelMode
@@ -51,6 +53,9 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _toast = MutableStateFlow<Pair<String, Boolean>?>(null)
     val toast: StateFlow<Pair<String, Boolean>?> = _toast
+
+    private val _updateInfo = MutableStateFlow<UpdateInfo?>(null)
+    val updateInfo: StateFlow<UpdateInfo?> = _updateInfo
 
     val engineStatus = controller.status
     val scanProgress = controller.selector.scanProgress
@@ -415,6 +420,49 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
                     showToast("Профиль импортирован (подписок +$added, дублей $skipped)")
                 }
                 .onFailure { showToast("Ошибка импорта: ${it.message}", isError = true) }
+        }
+    }
+
+    fun importFromClipboardOrQr(raw: String) {
+        val cleaned = raw.trim()
+        if (cleaned.isEmpty()) {
+            showToast("Буфер обмена пуст", isError = true)
+            return
+        }
+        val lines = cleaned.lines()
+            .map { it.trim() }
+            .filter { line ->
+                line.startsWith("http://", true) ||
+                    line.startsWith("https://", true) ||
+                    line.startsWith("vless://", true) ||
+                    line.startsWith("hy2://", true) ||
+                    line.startsWith("hysteria2://", true) ||
+                    line.startsWith("vmess://", true) ||
+                    line.startsWith("trojan://", true)
+            }
+        when {
+            lines.size > 1 -> addSubscriptionsBulk(lines)
+            lines.size == 1 -> addSubscription("", lines.first())
+            else -> showToast("Не найдено ссылок подписок или ключей (vless/hy2/vmess/trojan)", isError = true)
+        }
+    }
+
+    fun checkUpdates() {
+        viewModelScope.launch {
+            _busyAction.value = "update"
+            val port = if (controller.isConnected()) db.loadSettings().mixedPort else null
+            val res = UpdateChecker.checkLatest(port)
+            _busyAction.value = null
+            res.onSuccess { info ->
+                _updateInfo.value = info
+                if (info.hasUpdate) {
+                    showToast("Доступна новая версия v${info.latestVersion}!")
+                } else {
+                    showToast("Установлена последняя версия (v${info.currentVersion})")
+                }
+            }.onFailure { err ->
+                showToast("Ошибка проверки: ${err.message}", isError = true)
+            }
         }
     }
 }

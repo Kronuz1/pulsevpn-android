@@ -25,8 +25,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.PlaylistAdd
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
@@ -44,6 +46,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -70,6 +73,8 @@ fun ServersScreen(
     busyAction: String?,
     onAddSubscription: (String, String) -> Unit,
     onAddBulk: (List<String>) -> Unit,
+    onImportFromText: (String) -> Unit,
+    onScanQr: () -> Unit,
     onToggleSubscription: (String, Boolean) -> Unit,
     onDeleteSubscription: (String) -> Unit,
     onRefreshSubscriptions: (Set<String>?) -> Unit,
@@ -79,6 +84,7 @@ fun ServersScreen(
     onToggleExclude: (ProxyNode) -> Unit
 ) {
     val p = LocalPulsePalette.current
+    val clipboard = LocalClipboardManager.current
     var subName by remember { mutableStateOf("") }
     var subUrl by remember { mutableStateOf("") }
     var bulkOpen by remember { mutableStateOf(false) }
@@ -248,6 +254,46 @@ fun ServersScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(Icons.Rounded.PlaylistAdd, contentDescription = "Списком", tint = if (bulkOpen) p.accentText else p.textPrimary)
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(CircleShape)
+                            .background(p.cardSubtle)
+                            .border(1.dp, p.border, CircleShape)
+                            .clickable(enabled = busyAction != "subs") {
+                                val text = clipboard.getText()?.text.orEmpty()
+                                onImportFromText(text)
+                            }
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(Icons.Rounded.ContentPaste, contentDescription = null, tint = p.textPrimary, modifier = Modifier.size(14.dp))
+                            Text("Из буфера", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = p.textPrimary, maxLines = 1, softWrap = false)
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(CircleShape)
+                            .background(p.cardSubtle)
+                            .border(1.dp, p.border, CircleShape)
+                            .clickable(enabled = busyAction != "subs") { onScanQr() }
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, tint = p.textPrimary, modifier = Modifier.size(14.dp))
+                            Text("QR-код", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = p.textPrimary, maxLines = 1, softWrap = false)
+                        }
                     }
                 }
 

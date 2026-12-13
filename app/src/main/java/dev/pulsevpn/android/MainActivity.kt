@@ -2,10 +2,14 @@ package dev.pulsevpn.android
 
 import android.Manifest
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -109,6 +113,31 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
+        val contents = result.contents
+        if (!contents.isNullOrBlank()) {
+            vm.importFromClipboardOrQr(contents)
+        }
+    }
+
+    private fun launchQrScanner() {
+        val opts = ScanOptions().apply {
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt("Наведите камеру на QR-код подписки или ключа")
+            setBeepEnabled(false)
+            setOrientationLocked(true)
+        }
+        qrScanLauncher.launch(opts)
+    }
+
+    private fun openExternalUrl(url: String) {
+        runCatching {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        }.onFailure {
+            vm.showToast("Не удалось открыть ссылку", isError = true)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -142,6 +171,7 @@ class MainActivity : ComponentActivity() {
             val busyAction by vm.busyAction.collectAsState()
             val toast by vm.toast.collectAsState()
             val lastConfigJson by vm.lastConfigJson.collectAsState()
+            val updateInfo by vm.updateInfo.collectAsState()
 
             val accentTheme = AccentTheme.fromId(settings.accentColor)
             var selectedTab by remember { mutableStateOf(BottomTab.HOME) }
@@ -207,6 +237,8 @@ class MainActivity : ComponentActivity() {
                                     busyAction = busyAction,
                                     onAddSubscription = { name, url -> vm.addSubscription(name, url) },
                                     onAddBulk = { urls -> vm.addSubscriptionsBulk(urls) },
+                                    onImportFromText = { text -> vm.importFromClipboardOrQr(text) },
+                                    onScanQr = { launchQrScanner() },
                                     onToggleSubscription = { id, en -> vm.toggleSubscription(id, en) },
                                     onDeleteSubscription = { id -> vm.deleteSubscription(id) },
                                     onRefreshSubscriptions = { ids -> vm.refreshSubscriptions(ids) },
@@ -239,6 +271,8 @@ class MainActivity : ComponentActivity() {
                                 BottomTab.SETTINGS -> SettingsScreen(
                                     settings = settings,
                                     lastConfigJson = lastConfigJson,
+                                    updateInfo = updateInfo,
+                                    busyAction = busyAction,
                                     onUpdateSettings = { reconnect, block -> vm.updateSettings(reconnect, block) },
                                     onSelectAccent = { vm.setAccent(it) },
                                     onToggleDarkTheme = { vm.toggleDarkTheme() },
@@ -249,7 +283,9 @@ class MainActivity : ComponentActivity() {
                                     onImportProfile = { inc ->
                                         pendingImportIncludeSubs = inc
                                         importProfileLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
-                                    }
+                                    },
+                                    onCheckUpdates = { vm.checkUpdates() },
+                                    onOpenUrl = { url -> openExternalUrl(url) }
                                 )
                             }
                         }
