@@ -1,5 +1,7 @@
 package dev.pulsevpn.android.ui.screens
 
+import android.graphics.Bitmap
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,18 +27,25 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.PlaylistAdd
+import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -46,12 +55,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
+import dev.pulsevpn.android.data.Parsers
 import dev.pulsevpn.android.model.Protocol
 import dev.pulsevpn.android.model.ProxyNode
 import dev.pulsevpn.android.model.ScanProgress
@@ -76,12 +91,17 @@ fun ServersScreen(
     onImportFromText: (String) -> Unit,
     onScanQr: () -> Unit,
     onToggleSubscription: (String, Boolean) -> Unit,
+    onRenameSubscription: (String, String) -> Unit,
+    onScanSubscription: (String) -> Unit,
     onDeleteSubscription: (String) -> Unit,
     onRefreshSubscriptions: (Set<String>?) -> Unit,
     onScanAll: () -> Unit,
+    onCancelScan: () -> Unit,
+    onDeleteDeadNodes: () -> Unit,
     onSelectNode: (String) -> Unit,
     onTogglePin: (ProxyNode) -> Unit,
-    onToggleExclude: (ProxyNode) -> Unit
+    onToggleExclude: (ProxyNode) -> Unit,
+    onToast: (String) -> Unit
 ) {
     val p = LocalPulsePalette.current
     val clipboard = LocalClipboardManager.current
@@ -93,6 +113,12 @@ fun ServersScreen(
     var searchQuery by remember { mutableStateOf("") }
     var protoFilter by remember { mutableStateOf<Protocol?>(null) }
     var onlyAlive by remember { mutableStateOf(false) }
+
+    var renamingSub by remember { mutableStateOf<Subscription?>(null) }
+    var renameInput by remember { mutableStateOf("") }
+    var sharingNode by remember { mutableStateOf<ProxyNode?>(null) }
+
+    val deadCount = remember(nodes) { nodes.count { !it.alive && it.lastTested != null && !it.pinned } }
 
     val filtered = remember(nodes, searchQuery, protoFilter, onlyAlive) {
         val q = searchQuery.trim().lowercase()
@@ -172,18 +198,26 @@ fun ServersScreen(
                         modifier = Modifier
                             .height(38.dp)
                             .clip(CircleShape)
-                            .background(p.accent)
-                            .clickable(enabled = !scanProgress.running) { onScanAll() }
+                            .background(if (scanProgress.running) p.danger.copy(alpha = 0.18f) else p.accent)
+                            .border(1.dp, if (scanProgress.running) p.danger.copy(alpha = 0.55f) else Color.Transparent, CircleShape)
+                            .clickable {
+                                if (scanProgress.running) onCancelScan() else onScanAll()
+                            }
                             .padding(horizontal = 13.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Icon(Icons.Rounded.Bolt, contentDescription = null, tint = p.accentFg, modifier = Modifier.size(15.dp))
+                            Icon(
+                                if (scanProgress.running) Icons.Rounded.Stop else Icons.Rounded.Bolt,
+                                contentDescription = null,
+                                tint = if (scanProgress.running) p.danger else p.accentFg,
+                                modifier = Modifier.size(15.dp)
+                            )
                             Text(
-                                if (scanProgress.running) "${scanProgress.tested}/${scanProgress.total}" else "Скан",
+                                if (scanProgress.running) "Стоп ${scanProgress.tested}/${scanProgress.total}" else "Скан",
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = p.accentFg,
+                                color = if (scanProgress.running) p.danger else p.accentFg,
                                 maxLines = 1,
                                 softWrap = false
                             )
@@ -369,23 +403,59 @@ fun ServersScreen(
                 Spacer(Modifier.height(8.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier.clickable { onRefreshSubscriptions(setOf(sub.id)) },
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = null, tint = p.accentText, modifier = Modifier.size(14.dp))
-                        Text("Обновить", fontSize = 11.sp, color = p.accentText)
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            modifier = Modifier.clickable(enabled = busyAction != "subs") { onRefreshSubscriptions(setOf(sub.id)) },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = null, tint = p.accentText, modifier = Modifier.size(14.dp))
+                            Text("Обновить", fontSize = 11.sp, color = p.accentText, maxLines = 1, softWrap = false)
+                        }
+                        Row(
+                            modifier = Modifier.clickable(enabled = !scanProgress.running) { onScanSubscription(sub.id) },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Icon(Icons.Rounded.Bolt, contentDescription = null, tint = p.textPrimary, modifier = Modifier.size(14.dp))
+                            Text("Скан", fontSize = 11.sp, color = p.textPrimary, maxLines = 1, softWrap = false)
+                        }
                     }
-                    Row(
-                        modifier = Modifier.clickable { onDeleteSubscription(sub.id) },
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = p.textSecondary, modifier = Modifier.size(14.dp))
-                        Text("Удалить", fontSize = 11.sp, color = p.textSecondary)
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Rounded.ContentCopy,
+                            contentDescription = "Копировать URL",
+                            tint = p.textSecondary,
+                            modifier = Modifier
+                                .size(16.dp)
+                                .clickable {
+                                    clipboard.setText(AnnotatedString(sub.url))
+                                    onToast("URL скопирован")
+                                }
+                        )
+                        Icon(
+                            Icons.Rounded.Edit,
+                            contentDescription = "Переименовать",
+                            tint = p.textSecondary,
+                            modifier = Modifier
+                                .size(16.dp)
+                                .clickable {
+                                    renamingSub = sub
+                                    renameInput = sub.name
+                                }
+                        )
+                        Icon(
+                            Icons.Rounded.DeleteOutline,
+                            contentDescription = "Удалить",
+                            tint = p.danger.copy(alpha = 0.85f),
+                            modifier = Modifier
+                                .size(17.dp)
+                                .clickable { onDeleteSubscription(sub.id) }
+                        )
                     }
                 }
             }
@@ -413,6 +483,21 @@ fun ServersScreen(
                         FilterPill(pr.label, protoFilter == pr) { protoFilter = if (protoFilter == pr) null else pr }
                     }
                     FilterPill("Только живые", onlyAlive) { onlyAlive = !onlyAlive }
+                    if (deadCount > 0) {
+                        Row(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(p.danger.copy(alpha = 0.12f))
+                                .border(1.dp, p.danger.copy(alpha = 0.4f), CircleShape)
+                                .clickable { onDeleteDeadNodes() }
+                                .padding(horizontal = 11.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(Icons.Rounded.DeleteSweep, contentDescription = null, tint = p.danger, modifier = Modifier.size(13.dp))
+                            Text("Убрать мёртвые ($deadCount)", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = p.danger, maxLines = 1, softWrap = false)
+                        }
+                    }
                 }
             }
         }
@@ -470,11 +555,19 @@ fun ServersScreen(
                         color = if (node.alive) latencyColor(node.latencyMs, p) else p.textSecondary
                     )
                     Icon(
+                        imageVector = Icons.Rounded.QrCode2,
+                        contentDescription = "Поделиться QR",
+                        tint = p.textSecondary,
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clickable { sharingNode = node }
+                    )
+                    Icon(
                         imageVector = if (node.pinned) Icons.Rounded.Star else Icons.Rounded.StarBorder,
                         contentDescription = "Закрепить",
                         tint = if (node.pinned) p.accentText else p.textSecondary,
                         modifier = Modifier
-                            .size(20.dp)
+                            .size(19.dp)
                             .clickable { onTogglePin(node) }
                     )
                     Icon(
@@ -489,7 +582,110 @@ fun ServersScreen(
             }
         }
     }
+
+    // Rename Subscription Dialog
+    renamingSub?.let { sub ->
+        AlertDialog(
+            onDismissRequest = { renamingSub = null },
+            containerColor = p.cardStrong,
+            title = { Text("Переименовать подписку", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = p.textPrimary) },
+            text = {
+                OutlinedTextField(
+                    value = renameInput,
+                    onValueChange = { renameInput = it },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = tfColors,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onRenameSubscription(sub.id, renameInput)
+                    renamingSub = null
+                }) {
+                    Text("Сохранить", color = p.accentText, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingSub = null }) {
+                    Text("Отмена", color = p.textSecondary)
+                }
+            }
+        )
+    }
+
+    // Share Node QR & URI Dialog
+    sharingNode?.let { node ->
+        val shareUri = remember(node.id) { Parsers.buildShareUri(node) }
+        val qrBmp = remember(shareUri) { generateQrBitmap(shareUri, 512) }
+        AlertDialog(
+            onDismissRequest = { sharingNode = null },
+            containerColor = p.cardStrong,
+            title = {
+                Column {
+                    Text(node.name, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = p.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("${node.protocol.label} · ${node.server}:${node.port}", fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = p.textSecondary)
+                }
+            },
+            text = {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (qrBmp != null) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Color.White)
+                                .padding(12.dp)
+                        ) {
+                            Image(
+                                bitmap = qrBmp,
+                                contentDescription = "QR-код узла",
+                                modifier = Modifier.size(210.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = shareUri,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = p.textSecondary,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    clipboard.setText(AnnotatedString(shareUri))
+                    onToast("Ссылка узла скопирована")
+                    sharingNode = null
+                }) {
+                    Text("Копировать ссылку", color = p.accentText, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { sharingNode = null }) {
+                    Text("Закрыть", color = p.textSecondary)
+                }
+            }
+        )
+    }
 }
+
+private fun generateQrBitmap(text: String, sizePx: Int): ImageBitmap? = runCatching {
+    val matrix = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, sizePx, sizePx)
+    val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+    for (x in 0 until sizePx) {
+        for (y in 0 until sizePx) {
+            bmp.setPixel(x, y, if (matrix.get(x, y)) android.graphics.Color.BLACK else android.graphics.Color.WHITE)
+        }
+    }
+    bmp.asImageBitmap()
+}.getOrNull()
 
 @Composable
 private fun FilterPill(label: String, selected: Boolean, onClick: () -> Unit) {

@@ -53,6 +53,7 @@ import dev.pulsevpn.android.ui.components.GlassCard
 import dev.pulsevpn.android.ui.components.GlassToggle
 import dev.pulsevpn.android.ui.theme.LocalPulsePalette
 import dev.pulsevpn.android.ui.theme.accentSwatchColor
+import dev.pulsevpn.android.ui.theme.countryCodeToFlag
 
 @Composable
 fun SettingsScreen(
@@ -63,6 +64,7 @@ fun SettingsScreen(
     onUpdateSettings: (reconnectIfActive: Boolean, (AppSettings) -> AppSettings) -> Unit,
     onSelectAccent: (AccentTheme) -> Unit,
     onToggleDarkTheme: () -> Unit,
+    onResetCooldowns: () -> Unit,
     onExportProfile: (includeSubs: Boolean) -> Unit,
     onImportProfile: (includeSubs: Boolean) -> Unit,
     onCheckUpdates: () -> Unit,
@@ -244,6 +246,105 @@ fun SettingsScreen(
                         onCheckedChange = { v ->
                             onUpdateSettings(false) { it.copy(autoSelect = it.autoSelect.copy(pauseOnScreenOff = v)) }
                         }
+                    )
+                }
+
+                // Preferred countries for Auto-Select
+                Spacer(Modifier.height(14.dp))
+                Text("Предпочитаемые страны (приоритет в пуле)", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = p.textPrimary)
+                Spacer(Modifier.height(6.dp))
+                val prefPool = listOf("DE", "NL", "FI", "PL", "SE", "GB", "CH", "AT", "FR", "EE", "LV", "TR", "US", "SG", "JP")
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    for (cc in prefPool) {
+                        val active = settings.autoSelect.preferredCountries.any { it.equals(cc, true) }
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(if (active) p.accentSoft else p.cardSubtle)
+                                .border(1.dp, if (active) p.accentBorder else p.border, CircleShape)
+                                .clickable {
+                                    onUpdateSettings(false) { s ->
+                                        val next = s.autoSelect.preferredCountries.toMutableList()
+                                        if (active) next.removeAll { it.equals(cc, true) } else next.add(cc)
+                                        s.copy(autoSelect = s.autoSelect.copy(preferredCountries = next))
+                                    }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                "${countryCodeToFlag(cc) ?: ""} $cc",
+                                fontSize = 11.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (active) p.accentText else p.textSecondary,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+
+                // Excluded countries for Auto-Select
+                Spacer(Modifier.height(12.dp))
+                Text("Исключить страны из автовыбора", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = p.textPrimary)
+                Spacer(Modifier.height(6.dp))
+                val exclPool = listOf("RU", "CN", "US", "IR", "BY", "HK", "TR", "BR", "IN", "AU")
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    for (cc in exclPool) {
+                        val active = settings.autoSelect.excludedCountries.any { it.equals(cc, true) }
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(if (active) p.danger.copy(alpha = 0.16f) else p.cardSubtle)
+                                .border(1.dp, if (active) p.danger.copy(alpha = 0.5f) else p.border, CircleShape)
+                                .clickable {
+                                    onUpdateSettings(false) { s ->
+                                        val next = s.autoSelect.excludedCountries.toMutableList()
+                                        if (active) next.removeAll { it.equals(cc, true) } else next.add(cc)
+                                        s.copy(autoSelect = s.autoSelect.copy(excludedCountries = next))
+                                    }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                "${countryCodeToFlag(cc) ?: ""} $cc",
+                                fontSize = 11.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (active) p.danger else p.textSecondary,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(CircleShape)
+                        .background(p.cardSubtle)
+                        .border(1.dp, p.border, CircleShape)
+                        .clickable { onResetCooldowns() }
+                        .padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        "Сбросить cooldown узлов",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = p.textPrimary,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }

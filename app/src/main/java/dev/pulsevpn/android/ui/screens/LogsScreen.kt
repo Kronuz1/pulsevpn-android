@@ -20,6 +20,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Icon
@@ -34,6 +35,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -56,9 +59,11 @@ fun LogsScreen(
     logs: List<LogEntry>,
     onRefreshConnections: () -> Unit,
     onCloseAllConnections: () -> Unit,
-    onClearLogs: () -> Unit
+    onClearLogs: () -> Unit,
+    onToast: (String) -> Unit
 ) {
     val p = LocalPulsePalette.current
+    val clipboard = LocalClipboardManager.current
     var subTab by remember { mutableIntStateOf(0) } // 0 = Соединения, 1 = Логи
     val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
@@ -119,17 +124,38 @@ fun LogsScreen(
                         }
                     }
                 } else {
-                    Box(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(p.cardBg)
-                            .border(1.dp, p.border, CircleShape)
-                            .clickable(enabled = logs.isNotEmpty()) { onClearLogs() }
-                            .padding(horizontal = 12.dp, vertical = 7.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = p.textPrimary, modifier = Modifier.size(14.dp))
-                            Text("Очистить", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = p.textPrimary, maxLines = 1, softWrap = false)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(p.cardBg)
+                                .border(1.dp, p.border, CircleShape)
+                                .clickable(enabled = logs.isNotEmpty()) {
+                                    val dumped = logs.reversed().joinToString("\n") { e ->
+                                        "[${timeFmt.format(Date(e.timestamp * 1000L))}] [${e.level.uppercase()}] [${e.source}] ${e.message}"
+                                    }
+                                    clipboard.setText(AnnotatedString(dumped))
+                                    onToast("Логи скопированы (${logs.size} строк)")
+                                }
+                                .padding(horizontal = 11.dp, vertical = 7.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = p.textPrimary, modifier = Modifier.size(13.dp))
+                                Text("Копировать", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = p.textPrimary, maxLines = 1, softWrap = false)
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(p.cardBg)
+                                .border(1.dp, p.border, CircleShape)
+                                .clickable(enabled = logs.isNotEmpty()) { onClearLogs() }
+                                .padding(horizontal = 11.dp, vertical = 7.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = p.textPrimary, modifier = Modifier.size(14.dp))
+                                Text("Очистить", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = p.textPrimary, maxLines = 1, softWrap = false)
+                            }
                         }
                     }
                 }

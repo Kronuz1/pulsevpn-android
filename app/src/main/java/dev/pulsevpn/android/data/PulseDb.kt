@@ -206,6 +206,20 @@ class PulseDb(context: Context) : SQLiteOpenHelper(context, "pulsevpn.db", null,
         writableDatabase.delete("subscriptions", "id = ?", arrayOf(id))
     }
 
+    @Synchronized
+    fun clearAllCooldowns(): Int {
+        val cv = ContentValues().apply {
+            putNull("cooldown_until")
+            put("fail_streak", 0)
+        }
+        return writableDatabase.update("nodes", cv, "cooldown_until IS NOT NULL OR fail_streak > 0", null)
+    }
+
+    @Synchronized
+    fun deleteDeadNodes(): Int {
+        return writableDatabase.delete("nodes", "alive = 0 AND last_tested IS NOT NULL AND pinned = 0", null)
+    }
+
     private data class PreservedMetrics(
         val pinned: Int,
         val excluded: Int,
@@ -226,8 +240,8 @@ class PulseDb(context: Context) : SQLiteOpenHelper(context, "pulsevpn.db", null,
         try {
             val preserved = HashMap<String, PreservedMetrics>()
             db.rawQuery(
-                "SELECT id, pinned, excluded, alive, latency_ms, jitter_ms, success_rate, score, fail_streak, cooldown_until, last_tested FROM nodes",
-                null
+                "SELECT id, pinned, excluded, alive, latency_ms, jitter_ms, success_rate, score, fail_streak, cooldown_until, last_tested FROM nodes WHERE subscription_id = ?",
+                arrayOf(subscriptionId)
             ).use { c ->
                 while (c.moveToNext()) {
                     preserved[c.getString(0)] = PreservedMetrics(

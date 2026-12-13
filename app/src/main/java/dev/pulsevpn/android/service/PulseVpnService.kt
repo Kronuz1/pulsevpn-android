@@ -17,6 +17,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import dev.pulsevpn.android.MainActivity
 import dev.pulsevpn.android.PulseApp
 import dev.pulsevpn.android.R
@@ -59,9 +60,13 @@ class PulseVpnService : VpnService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var tunInterface: ParcelFileDescriptor? = null
     private var singboxProcess: Process? = null
+    private var startJob: Job? = null
+    private var watchdogJob: Job? = null
     private var statsJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var screenReceiver: BroadcastReceiver? = null
+    @Volatile private var stoppingByUser: Boolean = false
+    @Volatile private var crashRestarts: Int = 0
 
     private val controller get() = (application as PulseApp).controller
 
@@ -73,6 +78,8 @@ class PulseVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                stoppingByUser = true
+                startJob?.cancel()
                 stopVpnInternal()
                 stopSelf()
                 return START_NOT_STICKY
@@ -94,8 +101,13 @@ class PulseVpnService : VpnService() {
                 val mode = intent.getStringExtra(EXTRA_APP_TUNNEL_MODE) ?: "BYPASS_SELECTED"
                 val appSplit = intent.getBooleanExtra(EXTRA_APP_SPLIT_ENABLED, true)
                 val blockIpv6 = intent.getBooleanExtra(EXTRA_BLOCK_IPV6, true)
+                stoppingByUser = false
+                crashRestarts = 0
                 startForegroundCompat(buildNotification("Подключение...", ""))
-                scope.launch {
+                val prev = startJob
+                startJob = scope.launch {
+                    prev?.cancel()
+                    prev?.join()
                     startVpnInternal(appSplit, mode, excluded, allowed, blockIpv6)
                 }
                 return START_STICKY
@@ -253,9 +265,41 @@ class PulseVpnService : VpnService() {
 
         controller.pushLog("info", "vpn", "TUN-интерфейс поднят (sing-box + hev-socks5-tunnel)")
         controller.onServiceConnected()
+        startProcessWatchdog(proc, singboxBin, configFile, runtimeDir, appSplitEnabled, appTunnelMode, excludedPackages, allowedPackages, blockIpv6)
         registerWatchers()
         startStatsLoop()
         updateNotification()
+    }
+
+    private fun startProcessWatchdog(
+        proc: Process,
+        singboxBin: File,
+        configFile: File,
+        runtimeDir: File,
+        appSplitEnabled: Boolean,
+        appTunnelMode: String,
+        excludedPackages: List<String>,
+        allowedPackages: List<String>,
+        blockIpv6: Boolean
+    ) {
+        watchdogJob?.cancel()
+        watchdogJob = scope.launch {
+            val exitCode = runCatching { proc.waitFor() }.getOrDefault(-1)
+            if (stoppingByUser || singboxProcess !== proc || tunInterface == null) return@launch
+            controller.pushLog("error", "watchdog", "sing-box неожиданно завершился (код $exitCode)")
+            if (crashRestarts < 2 && singboxBin.exists() && configFile.exists()) {
+                crashRestarts++
+                controller.pushLog("warn", "watchdog", "Автоперезапуск ядра (попытка $crashRestarts/2)...")
+                delay(700)
+                if (!stoppingByUser) {
+                    startVpnInternal(appSplitEnabled, appTunnelMode, excludedPackages, allowedPackages, blockIpv6)
+                }
+            } else {
+                stopVpnInternal()
+                controller.onServiceDisconnected("Ядро sing-box остановилось (код $exitCode)")
+                stopSelf()
+            }
+        }
     }
 
     private fun startStatsLoop() {
@@ -302,7 +346,7 @@ class PulseVpnService : VpnService() {
             }
         }
         screenReceiver = rec
-        registerReceiver(rec, filter)
+        ContextCompat.registerReceiver(this, rec, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
 
         // Wi-Fi <-> Cellular network change watcher
         val cm = getSystemService(ConnectivityManager::class.java)
@@ -317,7 +361,7 @@ class PulseVpnService : VpnService() {
                     firstCallback = false
                     return
                 }
-                controller.onNetworkChangedOrScreenWake()
+                controller.onNetworkChangedOrScreenWake(clearCooldowns = true)
             }
         }
         networkCallback = cb
@@ -334,6 +378,8 @@ class PulseVpnService : VpnService() {
     }
 
     private fun stopVpnInternal() {
+        watchdogJob?.cancel()
+        watchdogJob = null
         statsJob?.cancel()
         statsJob = null
         unregisterWatchers()
@@ -349,6 +395,7 @@ class PulseVpnService : VpnService() {
     }
 
     override fun onRevoke() {
+        stoppingByUser = true
         stopVpnInternal()
         controller.onServiceDisconnected("VPN остановлен системой")
         stopSelf()
@@ -356,6 +403,7 @@ class PulseVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        stoppingByUser = true
         stopVpnInternal()
         super.onDestroy()
     }

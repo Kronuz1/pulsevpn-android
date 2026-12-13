@@ -8,6 +8,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.URI
 import java.util.concurrent.TimeUnit
 
@@ -26,11 +28,31 @@ data class BulkAddSummary(
 
 class SubscriptionFetcher(private val db: PulseDb) {
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
+    @Volatile
+    var proxyPortProvider: (() -> Int?)? = null
+
+    private val directClient = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(18, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
+
+    private fun buildClients(): List<OkHttpClient> {
+        val port = proxyPortProvider?.invoke()
+        return if (port != null) {
+            listOf(
+                OkHttpClient.Builder()
+                    .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port)))
+                    .connectTimeout(10, TimeUnit.SECONDS)
+                    .readTimeout(18, TimeUnit.SECONDS)
+                    .followRedirects(true)
+                    .build(),
+                directClient
+            )
+        } else {
+            listOf(directClient)
+        }
+    }
 
     suspend fun refreshSubscriptions(targetIds: Set<String>? = null): SubRefreshSummary = withContext(Dispatchers.IO) {
         val all = db.listSubscriptions()
@@ -141,7 +163,8 @@ class SubscriptionFetcher(private val db: PulseDb) {
         val trimmed = sub.url.trim()
         if (trimmed.startsWith("vless://") || trimmed.startsWith("hy2://") ||
             trimmed.startsWith("hysteria2://") || trimmed.startsWith("vmess://") ||
-            trimmed.startsWith("trojan://")
+            trimmed.startsWith("trojan://") || trimmed.startsWith("ss://") ||
+            trimmed.startsWith("tuic://")
         ) {
             val nodes = Parsers.parseSubscriptionPayload(trimmed, sub.id, sub.name)
             return@runCatching FetchedSub(nodes, null, null, null, null, null)
@@ -149,40 +172,48 @@ class SubscriptionFetcher(private val db: PulseDb) {
 
         val req = Request.Builder()
             .url(trimmed)
-            .header("User-Agent", "sing-box/1.14 PulseVPN-Android/1.0")
+            .header("User-Agent", "sing-box/1.14 PulseVPN-Android/1.2")
             .build()
 
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) error("HTTP ${resp.code}")
+        var lastErr: Throwable? = null
+        for (client in buildClients()) {
+            val attempt = runCatching {
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("HTTP ${resp.code}")
 
-            var upload: Long? = null
-            var download: Long? = null
-            var total: Long? = null
-            var expire: Long? = null
-            resp.header("subscription-userinfo")?.split(';')?.forEach { part ->
-                val kv = part.trim().split('=', limit = 2)
-                if (kv.size == 2) {
-                    val v = kv[1].trim().toLongOrNull()
-                    when (kv[0].trim().lowercase()) {
-                        "upload" -> upload = v
-                        "download" -> download = v
-                        "total" -> total = v
-                        "expire" -> expire = v
+                    var upload: Long? = null
+                    var download: Long? = null
+                    var total: Long? = null
+                    var expire: Long? = null
+                    resp.header("subscription-userinfo")?.split(';')?.forEach { part ->
+                        val kv = part.trim().split('=', limit = 2)
+                        if (kv.size == 2) {
+                            val v = kv[1].trim().toLongOrNull()
+                            when (kv[0].trim().lowercase()) {
+                                "upload" -> upload = v
+                                "download" -> download = v
+                                "total" -> total = v
+                                "expire" -> expire = v
+                            }
+                        }
                     }
+
+                    val headerTitle = listOf("profile-title", "name-title", "profile-name", "subscription-name")
+                        .firstNotNullOfOrNull { h -> resp.header(itOrNull(h))?.let { Parsers.decodeTitleValue(it) } }
+                        ?: extractContentDispositionTitle(resp.header("content-disposition"))
+
+                    val body = resp.body?.string().orEmpty()
+                    val detectedTitle = headerTitle ?: Parsers.extractTitleFromBody(body)
+                    val nodes = Parsers.parseSubscriptionPayload(body, sub.id, sub.name)
+                    if (nodes.isEmpty()) error("Подписка не содержит поддерживаемых узлов")
+
+                    FetchedSub(nodes, upload, download, total, expire, detectedTitle)
                 }
             }
-
-            val headerTitle = listOf("profile-title", "name-title", "profile-name", "subscription-name")
-                .firstNotNullOfOrNull { h -> resp.header(itOrNull(h))?.let { Parsers.decodeTitleValue(it) } }
-                ?: extractContentDispositionTitle(resp.header("content-disposition"))
-
-            val body = resp.body?.string().orEmpty()
-            val detectedTitle = headerTitle ?: Parsers.extractTitleFromBody(body)
-            val nodes = Parsers.parseSubscriptionPayload(body, sub.id, sub.name)
-            if (nodes.isEmpty()) error("Подписка не содержит поддерживаемых узлов")
-
-            FetchedSub(nodes, upload, download, total, expire, detectedTitle)
+            if (attempt.isSuccess) return@runCatching attempt.getOrThrow()
+            lastErr = attempt.exceptionOrNull()
         }
+        throw (lastErr ?: IllegalStateException("Не удалось загрузить подписку"))
     }
 
     private fun itOrNull(s: String) = s

@@ -172,6 +172,7 @@ class MainActivity : ComponentActivity() {
             val toast by vm.toast.collectAsState()
             val lastConfigJson by vm.lastConfigJson.collectAsState()
             val updateInfo by vm.updateInfo.collectAsState()
+            val speedHistory by vm.speedHistory.collectAsState()
 
             val accentTheme = AccentTheme.fromId(settings.accentColor)
             var selectedTab by remember { mutableStateOf(BottomTab.HOME) }
@@ -202,6 +203,7 @@ class MainActivity : ComponentActivity() {
                                 BottomTab.HOME -> HomeScreen(
                                     settings = settings,
                                     status = status,
+                                    speedHistory = speedHistory,
                                     subscriptions = subscriptions,
                                     nodes = nodes,
                                     scanProgress = scanProgress,
@@ -240,12 +242,17 @@ class MainActivity : ComponentActivity() {
                                     onImportFromText = { text -> vm.importFromClipboardOrQr(text) },
                                     onScanQr = { launchQrScanner() },
                                     onToggleSubscription = { id, en -> vm.toggleSubscription(id, en) },
+                                    onRenameSubscription = { id, name -> vm.renameSubscription(id, name) },
+                                    onScanSubscription = { id -> vm.scanSubscription(id) },
                                     onDeleteSubscription = { id -> vm.deleteSubscription(id) },
                                     onRefreshSubscriptions = { ids -> vm.refreshSubscriptions(ids) },
                                     onScanAll = { vm.scanAllNodes() },
+                                    onCancelScan = { vm.cancelScan() },
+                                    onDeleteDeadNodes = { vm.deleteDeadNodes() },
                                     onSelectNode = { id -> vm.selectNode(id) },
                                     onTogglePin = { node -> vm.togglePin(node) },
-                                    onToggleExclude = { node -> vm.toggleExclude(node) }
+                                    onToggleExclude = { node -> vm.toggleExclude(node) },
+                                    onToast = { msg -> vm.showToast(msg) }
                                 )
 
                                 BottomTab.ROUTING -> RoutingScreen(
@@ -265,7 +272,8 @@ class MainActivity : ComponentActivity() {
                                     logs = logs,
                                     onRefreshConnections = { vm.refreshLiveConnections() },
                                     onCloseAllConnections = { vm.closeAllConnections() },
-                                    onClearLogs = { vm.controller.clearLogs() }
+                                    onClearLogs = { vm.controller.clearLogs() },
+                                    onToast = { msg -> vm.showToast(msg) }
                                 )
 
                                 BottomTab.SETTINGS -> SettingsScreen(
@@ -276,6 +284,7 @@ class MainActivity : ComponentActivity() {
                                     onUpdateSettings = { reconnect, block -> vm.updateSettings(reconnect, block) },
                                     onSelectAccent = { vm.setAccent(it) },
                                     onToggleDarkTheme = { vm.toggleDarkTheme() },
+                                    onResetCooldowns = { vm.resetCooldowns() },
                                     onExportProfile = { inc ->
                                         pendingExportIncludeSubs = inc
                                         exportProfileLauncher.launch("pulsevpn-android-profile.json")

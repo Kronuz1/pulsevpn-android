@@ -26,6 +26,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -55,6 +57,11 @@ class VpnEngineController(
 
     private val _lastConfigJson = MutableStateFlow("")
     val lastConfigJson: StateFlow<String> = _lastConfigJson
+
+    private val _speedHistory = MutableStateFlow<List<Long>>(emptyList())
+    val speedHistory: StateFlow<List<Long>> = _speedHistory
+
+    private val connectMutex = Mutex()
 
     val selector = AutoSelector(db, singboxBin, runtimeDir) { level, src, msg ->
         pushLog(level, src, msg)
@@ -113,13 +120,19 @@ class VpnEngineController(
      * 5. Generates sing-box 1.14 config + hev-socks5-tunnel YAML & launches PulseVpnService.
      */
     suspend fun connectAutopilot(requestedNodeId: String? = null): Result<Unit> = withContext(Dispatchers.IO) {
+        connectMutex.withLock {
+            connectAutopilotLocked(requestedNodeId)
+        }
+    }
+
+    private suspend fun connectAutopilotLocked(requestedNodeId: String?): Result<Unit> {
         if (VpnService.prepare(context) != null) {
-            return@withContext Result.failure(IllegalStateException("NEED_VPN_PERMISSION"))
+            return Result.failure(IllegalStateException("NEED_VPN_PERMISSION"))
         }
         if (!singboxBin.exists()) {
             val msg = "Ядро libsingbox.so не найдено в APK"
             setError(msg)
-            return@withContext Result.failure(IllegalStateException(msg))
+            return Result.failure(IllegalStateException(msg))
         }
 
         var settings = db.loadSettings()
@@ -144,19 +157,21 @@ class VpnEngineController(
             }
         }
 
-        // 2. Download missing .srs rule-sets
+        // 2. Download missing .srs rule-sets (via proxy if VPN already connected)
         if (settings.splitRoutingEnabled || settings.adblockEnabled) {
+            val proxyPort = if (isConnected()) settings.mixedPort else null
             RuleSetManager.downloadMissing(
                 rulesetsDir,
                 includeRu = settings.splitRoutingEnabled && settings.routing.bypassRu,
-                includeAdblock = settings.adblockEnabled
+                includeAdblock = settings.adblockEnabled,
+                proxyPort = proxyPort
             )
         }
 
         var pool = selector.buildActivePool(settings)
         if (pool.isEmpty()) {
             _status.value = _status.value.copy(state = ConnectionState.DISCONNECTED)
-            return@withContext Result.failure(IllegalStateException("Нет доступных узлов. Добавьте подписки во вкладке «Серверы»."))
+            return Result.failure(IllegalStateException("Нет доступных узлов. Добавьте подписки во вкладке «Серверы»."))
         }
 
         // 3. Auto-scan if fewer than 5 fresh alive nodes
@@ -229,7 +244,7 @@ class VpnEngineController(
         } else {
             context.startService(intent)
         }
-        Result.success(Unit)
+        return Result.success(Unit)
     }
 
     fun disconnect() {
@@ -258,17 +273,22 @@ class VpnEngineController(
         monitorJob?.cancel()
         monitorJob = null
         clashApi = null
+        _speedHistory.value = emptyList()
         _status.value = _status.value.copy(
             state = if (error != null) ConnectionState.ERROR else ConnectionState.DISCONNECTED,
             connectedSince = null,
             upBps = 0,
             downBps = 0,
+            totalUp = 0,
+            totalDown = 0,
             lastError = error
         )
         PulseTileService.requestTileUpdate(context)
     }
 
     fun updateTraffic(upBps: Long, downBps: Long, totalUp: Long, totalDown: Long) {
+        val nextHist = (_speedHistory.value + downBps).takeLast(28)
+        _speedHistory.value = nextHist
         _status.value = _status.value.copy(
             upBps = upBps,
             downBps = downBps,
@@ -341,7 +361,15 @@ class VpnEngineController(
         refreshPoolSummary(pool)
     }
 
-    fun onNetworkChangedOrScreenWake() {
+    fun onNetworkChangedOrScreenWake(clearCooldowns: Boolean = false) {
+        if (clearCooldowns) {
+            scope.launch {
+                val cleared = db.clearAllCooldowns()
+                if (cleared > 0) {
+                    pushLog("info", "network", "Сброшен cooldown у $cleared узлов после восстановления сети")
+                }
+            }
+        }
         if (!isConnected()) return
         scope.launch {
             delay(1500)

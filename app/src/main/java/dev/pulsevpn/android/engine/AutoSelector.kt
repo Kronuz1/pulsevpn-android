@@ -32,6 +32,14 @@ class AutoSelector(
     private val scanMutex = Mutex()
     private val betterStreak = HashMap<String, Int>()
 
+    @Volatile private var cancelScanRequested = false
+    @Volatile private var activeScannerProc: Process? = null
+
+    fun cancelScan() {
+        cancelScanRequested = true
+        runCatching { activeScannerProc?.destroyForcibly() }
+    }
+
     companion object {
         private const val BATCH_SIZE = 70
         private const val CONCURRENT_PROBES = 24
@@ -57,6 +65,13 @@ class AutoSelector(
         val poolLimit = settings.autoSelect.poolSize.coerceIn(5, 50)
         val all = db.listNodes(onlyEnabledSubs = true)
 
+        val preferredSet = settings.autoSelect.preferredCountries.map { it.uppercase() }.toSet()
+        fun effectiveScore(n: ProxyNode): Float {
+            val cc = n.countryCode?.uppercase()
+            val prefBonus = if (preferredSet.isNotEmpty() && cc != null && cc in preferredSet) -120f else 0f
+            return n.score + prefBonus
+        }
+
         val candidates = all.filter { n ->
             if (settings.selectedNodeId == n.id) return@filter true
             if (Parsers.isExcludedOrInfoNode(n, settings.autoSelect.excludedKeywords, settings.autoSelect.excludedCountries)) {
@@ -67,7 +82,7 @@ class AutoSelector(
         }.sortedWith(
             compareByDescending<ProxyNode> { it.pinned }
                 .thenByDescending { it.alive }
-                .thenBy { it.score }
+                .thenBy { effectiveScore(it) }
         ).toMutableList()
 
         val pool = mutableListOf<ProxyNode>()
@@ -101,15 +116,17 @@ class AutoSelector(
         return pool
     }
 
-    suspend fun scanAllNodes(settings: AppSettings): ScanProgress = withContext(Dispatchers.IO) {
+    suspend fun scanAllNodes(settings: AppSettings, onlySubId: String? = null): ScanProgress = withContext(Dispatchers.IO) {
         scanMutex.withLock {
+            cancelScanRequested = false
             if (!singboxBin.exists()) {
                 val p = ScanProgress(false, "libsingbox.so не найден", 0, 0, 0)
                 _scanProgress.value = p
                 return@withContext p
             }
 
-            val targets = db.listNodes(onlyEnabledSubs = true).filter { n ->
+            val targets = db.listNodes(onlyEnabledSubs = onlySubId == null).filter { n ->
+                if (onlySubId != null && n.subscriptionId != onlySubId) return@filter false
                 !Parsers.isExcludedOrInfoNode(n, settings.autoSelect.excludedKeywords, settings.autoSelect.excludedCountries)
             }
             val total = targets.size
@@ -130,6 +147,7 @@ class AutoSelector(
             val chunks = targets.chunked(BATCH_SIZE)
 
             chunks.forEachIndexed { idx, chunk ->
+                if (cancelScanRequested) return@forEachIndexed
                 _scanProgress.value = ScanProgress(
                     true,
                     "Пакет ${idx + 1}/${chunks.size} ($tested/$total)",
@@ -139,7 +157,7 @@ class AutoSelector(
                 )
 
                 val validChunk = filterValidBatch(chunk, scannerPort, secret)
-                if (validChunk.isNotEmpty()) {
+                if (validChunk.isNotEmpty() && !cancelScanRequested) {
                     val cfgFile = File(runtimeDir, "scanner_config.json")
                     cfgFile.writeText(SingBoxConfigGen.generateScannerConfig(validChunk, scannerPort, secret))
 
@@ -151,50 +169,67 @@ class AutoSelector(
                     }.getOrNull()
 
                     if (proc != null) {
-                        val api = ClashApiClient(scannerPort, secret)
-                        var ready = false
-                        repeat(20) {
-                            if (!ready && api.isReady()) ready = true
-                            if (!ready) delay(150)
-                        }
-
-                        if (ready) {
-                            val sem = Semaphore(CONCURRENT_PROBES)
-                            val now = System.currentTimeMillis() / 1000
-                            val probeUrl = normalizeProbeUrl(settings.autoSelect.testUrl)
-                            val updates = coroutineScope {
-                                validChunk.map { node ->
-                                    async {
-                                        sem.withPermit {
-                                            val r = api.testDelay(node.id, probeUrl, 3000)
-                                            r.fold(
-                                                onSuccess = { ms ->
-                                                    // Quick 2nd warm probe so cold DNS/handshake doesn't inflate latency
-                                                    val warmMs = api.testDelay(node.id, probeUrl, 2500).getOrNull()
-                                                    val finalMs = if (warmMs != null) minOf(ms, warmMs) else ms
-                                                    PulseDb.ScanUpdate(node.id, true, finalMs, computeScore(finalMs, 0, 0.85f), now)
-                                                },
-                                                onFailure = {
-                                                    PulseDb.ScanUpdate(node.id, false, null, 99999f, now)
-                                                }
-                                            )
-                                        }
-                                    }
-                                }.awaitAll()
+                        activeScannerProc = proc
+                        try {
+                            val api = ClashApiClient(scannerPort, secret)
+                            var ready = false
+                            repeat(20) {
+                                if (cancelScanRequested) return@repeat
+                                if (!ready && api.isReady()) ready = true
+                                if (!ready) delay(150)
                             }
-                            alive += updates.count { it.alive }
-                            db.batchUpdateScanResults(updates)
+
+                            if (ready && !cancelScanRequested) {
+                                val sem = Semaphore(CONCURRENT_PROBES)
+                                val now = System.currentTimeMillis() / 1000
+                                val probeUrl = normalizeProbeUrl(settings.autoSelect.testUrl)
+                                val updates = coroutineScope {
+                                    validChunk.map { node ->
+                                        async {
+                                            sem.withPermit {
+                                                if (cancelScanRequested) return@withPermit null
+                                                val r = api.testDelay(node.id, probeUrl, 3000)
+                                                r.fold(
+                                                    onSuccess = { ms ->
+                                                        if (cancelScanRequested) {
+                                                            PulseDb.ScanUpdate(node.id, true, ms, computeScore(ms, 0, 0.85f), now)
+                                                        } else {
+                                                            val warmMs = api.testDelay(node.id, probeUrl, 2500).getOrNull()
+                                                            val finalMs = if (warmMs != null) minOf(ms, warmMs) else ms
+                                                            PulseDb.ScanUpdate(node.id, true, finalMs, computeScore(finalMs, 0, 0.85f), now)
+                                                        }
+                                                    },
+                                                    onFailure = {
+                                                        PulseDb.ScanUpdate(node.id, false, null, 99999f, now)
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }.awaitAll().filterNotNull()
+                                }
+                                if (updates.isNotEmpty()) {
+                                    alive += updates.count { it.alive }
+                                    db.batchUpdateScanResults(updates)
+                                }
+                            }
+                        } finally {
+                            activeScannerProc = null
+                            runCatching { proc.destroyForcibly() }
                         }
-                        runCatching { proc.destroyForcibly() }
                     }
                 }
                 tested += chunk.size
                 _scanProgress.value = ScanProgress(true, "Проверено $tested/$total", tested, total, alive)
             }
 
-            val done = ScanProgress(false, "Готово: $alive живых из $total", total, total, alive)
+            val phaseText = if (cancelScanRequested) {
+                "Остановлено: $alive живых из $tested"
+            } else {
+                "Готово: $alive живых из $total"
+            }
+            val done = ScanProgress(false, phaseText, tested, total, alive)
             _scanProgress.value = done
-            onLog("info", "selector", "Сканирование завершено: $alive живых из $total")
+            onLog("info", "selector", "Сканирование завершено: $phaseText")
             done
         }
     }

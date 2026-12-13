@@ -8,6 +8,7 @@ import org.json.JSONObject
 import org.yaml.snakeyaml.Yaml
 import java.net.URI
 import java.net.URLDecoder
+import java.net.URLEncoder
 import java.security.MessageDigest
 
 object Parsers {
@@ -122,6 +123,8 @@ object Parsers {
                     line.startsWith("hysteria2://") || line.startsWith("hy2://") -> parseHysteria2(line, subId, subName)
                     line.startsWith("vmess://") -> parseVmess(line, subId, subName)
                     line.startsWith("trojan://") -> parseTrojan(line, subId, subName)
+                    line.startsWith("ss://") -> parseShadowsocks(line, subId, subName)
+                    line.startsWith("tuic://") -> parseTuic(line, subId, subName)
                     else -> null
                 }
             }.getOrNull()
@@ -420,6 +423,149 @@ object Parsers {
         )
     }
 
+    private val validSsMethods = setOf(
+        "aes-128-gcm", "aes-192-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305",
+        "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
+        "none", "plain", "aes-128-ctr", "aes-192-ctr", "aes-256-ctr",
+        "aes-128-cfb", "aes-192-cfb", "aes-256-cfb", "chacha20-ietf"
+    )
+
+    private fun parseShadowsocks(uriStr: String, subId: String, subName: String): ProxyNode? {
+        val noScheme = uriStr.removePrefix("ss://")
+        val hashIdx = noScheme.indexOf('#')
+        val mainPart = if (hashIdx >= 0) noScheme.substring(0, hashIdx) else noScheme
+        val rawFrag = if (hashIdx >= 0) noScheme.substring(hashIdx + 1) else null
+
+        val qIdx = mainPart.indexOf('?')
+        val authorityAndUser = if (qIdx >= 0) mainPart.substring(0, qIdx) else mainPart
+
+        val method: String
+        val password: String
+        val server: String
+        val port: Int
+
+        if (authorityAndUser.contains('@')) {
+            val atIdx = authorityAndUser.lastIndexOf('@')
+            val userPart = authorityAndUser.substring(0, atIdx)
+            val hostPort = authorityAndUser.substring(atIdx + 1)
+            val decodedUser = if (userPart.contains(':')) {
+                runCatching { URLDecoder.decode(userPart, "UTF-8") }.getOrDefault(userPart)
+            } else {
+                decodeBase64Flexible(userPart)?.toString(Charsets.UTF_8) ?: return null
+            }
+            val colon = decodedUser.indexOf(':')
+            if (colon <= 0) return null
+            method = decodedUser.substring(0, colon).trim().lowercase()
+            password = decodedUser.substring(colon + 1)
+            val (h, p) = splitHostPort(hostPort) ?: return null
+            server = h
+            port = p
+        } else {
+            // Legacy ss://base64(method:password@host:port)
+            val decoded = decodeBase64Flexible(authorityAndUser)?.toString(Charsets.UTF_8) ?: return null
+            val atIdx = decoded.lastIndexOf('@')
+            if (atIdx <= 0) return null
+            val userPart = decoded.substring(0, atIdx)
+            val hostPort = decoded.substring(atIdx + 1)
+            val colon = userPart.indexOf(':')
+            if (colon <= 0) return null
+            method = userPart.substring(0, colon).trim().lowercase()
+            password = userPart.substring(colon + 1)
+            val (h, p) = splitHostPort(hostPort) ?: return null
+            server = h
+            port = p
+        }
+
+        if (method !in validSsMethods || server.isEmpty() || port !in 1..65535) return null
+        val name = decodeFragment(rawFrag, "$server:$port")
+        val ob = JSONObject()
+            .put("type", "shadowsocks")
+            .put("server", server)
+            .put("server_port", port)
+            .put("method", method)
+            .put("password", password)
+
+        val id = computeNodeId(Protocol.SHADOWSOCKS, server, port, "$method:$password", "", "")
+        return ProxyNode(
+            id = id,
+            subscriptionId = subId,
+            subscriptionName = subName,
+            name = name,
+            protocol = Protocol.SHADOWSOCKS,
+            server = server,
+            port = port,
+            countryCode = detectCountryCode(name),
+            singboxOutboundJson = ob.toString()
+        )
+    }
+
+    private fun parseTuic(uriStr: String, subId: String, subName: String): ProxyNode? {
+        val uri = URI(uriStr)
+        val userInfo = uri.userInfo?.takeIf { it.isNotEmpty() } ?: return null
+        val colon = userInfo.indexOf(':')
+        val uuid = if (colon > 0) userInfo.substring(0, colon) else userInfo
+        val password = if (colon > 0) userInfo.substring(colon + 1) else ""
+        val server = uri.host?.trim('[', ']') ?: return null
+        val port = if (uri.port > 0) uri.port else 443
+        val name = decodeFragment(uri.rawFragment, "$server:$port")
+        val params = parseQuery(uri.rawQuery)
+
+        val ob = JSONObject()
+            .put("type", "tuic")
+            .put("server", server)
+            .put("server_port", port)
+            .put("uuid", uuid)
+        if (password.isNotEmpty()) ob.put("password", password)
+
+        val cc = params["congestion_control"]?.lowercase()?.ifEmpty { null } ?: "bbr"
+        ob.put("congestion_control", cc)
+        val udpMode = params["udp_relay_mode"]?.lowercase()?.ifEmpty { null }
+        if (udpMode == "native" || udpMode == "quic") ob.put("udp_relay_mode", udpMode)
+
+        val sni = params["sni"]?.ifEmpty { null } ?: server
+        val tls = JSONObject()
+            .put("enabled", true)
+            .put("server_name", sni)
+        val insecure = params["allow_insecure"] ?: params["allowinsecure"] ?: params["insecure"]
+        if (insecure == "1" || insecure.equals("true", ignoreCase = true)) tls.put("insecure", true)
+        val alpnList = params["alpn"]?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }
+        if (!alpnList.isNullOrEmpty()) {
+            tls.put("alpn", JSONArray(alpnList))
+        } else {
+            tls.put("alpn", JSONArray(listOf("h3")))
+        }
+        ob.put("tls", tls)
+
+        val id = computeNodeId(Protocol.TUIC, server, port, "$uuid:$password", sni, cc)
+        return ProxyNode(
+            id = id,
+            subscriptionId = subId,
+            subscriptionName = subName,
+            name = name,
+            protocol = Protocol.TUIC,
+            server = server,
+            port = port,
+            countryCode = detectCountryCode(name),
+            singboxOutboundJson = ob.toString()
+        )
+    }
+
+    private fun splitHostPort(hostPort: String): Pair<String, Int>? {
+        val clean = hostPort.trim().trimEnd('/')
+        if (clean.startsWith("[")) {
+            val close = clean.indexOf(']')
+            if (close < 0) return null
+            val host = clean.substring(1, close)
+            val port = clean.substring(close + 1).removePrefix(":").toIntOrNull() ?: return null
+            return host to port
+        }
+        val colon = clean.lastIndexOf(':')
+        if (colon <= 0) return null
+        val host = clean.substring(0, colon)
+        val port = clean.substring(colon + 1).toIntOrNull() ?: return null
+        return host to port
+    }
+
     private fun parseSingboxJson(text: String, subId: String, subName: String): List<ProxyNode>? {
         val configs = runCatching {
             if (text.trimStart().startsWith("[")) {
@@ -442,6 +588,8 @@ object Parsers {
                     "hysteria2" -> Protocol.HYSTERIA2
                     "vmess" -> Protocol.VMESS
                     "trojan" -> Protocol.TROJAN
+                    "shadowsocks" -> Protocol.SHADOWSOCKS
+                    "tuic" -> Protocol.TUIC
                     else -> continue
                 }
                 val server = obj.optString("server").takeIf { it.isNotEmpty() } ?: continue
@@ -702,6 +850,27 @@ object Parsers {
                     val tr = clashTransport(p, ob)
                     ProxyNode(computeNodeId(Protocol.TROJAN, server, port, pw, sni.orEmpty(), tr), subId, subName, name, Protocol.TROJAN, server, port, detectCountryCode(name), ob.toString())
                 }
+                "ss", "shadowsocks" -> {
+                    val cipher = p["cipher"]?.toString()?.lowercase()?.takeIf { it in validSsMethods } ?: continue
+                    val pw = p["password"]?.toString()?.takeIf { it.isNotEmpty() } ?: continue
+                    ob.put("type", "shadowsocks").put("server", server).put("server_port", port)
+                        .put("method", cipher).put("password", pw)
+                    ProxyNode(computeNodeId(Protocol.SHADOWSOCKS, server, port, "$cipher:$pw", "", ""), subId, subName, name, Protocol.SHADOWSOCKS, server, port, detectCountryCode(name), ob.toString())
+                }
+                "tuic" -> {
+                    val uuid = p["uuid"]?.toString()?.takeIf { it.isNotEmpty() } ?: continue
+                    val pw = p["password"]?.toString().orEmpty()
+                    val sni = p["sni"]?.toString()?.ifEmpty { null } ?: server
+                    val cc = p["congestion-controller"]?.toString()?.ifEmpty { null } ?: "bbr"
+                    ob.put("type", "tuic").put("server", server).put("server_port", port)
+                        .put("uuid", uuid).put("congestion_control", cc)
+                    if (pw.isNotEmpty()) ob.put("password", pw)
+                    val tls = JSONObject().put("enabled", true).put("server_name", sni)
+                        .put("alpn", JSONArray(listOf("h3")))
+                    if (p["skip-cert-verify"] == true) tls.put("insecure", true)
+                    ob.put("tls", tls)
+                    ProxyNode(computeNodeId(Protocol.TUIC, server, port, "$uuid:$pw", sni, cc), subId, subName, name, Protocol.TUIC, server, port, detectCountryCode(name), ob.toString())
+                }
                 else -> null
             }
             if (node != null) out.add(node)
@@ -788,4 +957,129 @@ object Parsers {
         }
         return false
     }
+
+    /**
+     * Reconstructs a standard shareable URI (vless://, hysteria2://, vmess://, trojan://, ss://, tuic://)
+     * from a node's sing-box outbound JSON for clipboard sharing & QR code generation.
+     */
+    fun buildShareUri(node: ProxyNode): String = runCatching {
+        val ob = JSONObject(node.singboxOutboundJson)
+        val server = ob.optString("server", node.server)
+        val hostFmt = if (server.contains(':') && !server.startsWith("[")) "[$server]" else server
+        val port = ob.optInt("server_port", node.port)
+        val frag = urlEnc(node.name)
+        val tls = ob.optJSONObject("tls")
+        val tr = ob.optJSONObject("transport")
+
+        when (node.protocol) {
+            Protocol.VLESS -> {
+                val uuid = ob.optString("uuid")
+                val q = mutableListOf<String>()
+                val net = tr?.optString("type")?.ifEmpty { null } ?: "tcp"
+                q.add("type=$net")
+                ob.optString("flow").takeIf { it.isNotEmpty() }?.let { q.add("flow=${urlEnc(it)}") }
+                if (tls != null && tls.optBoolean("enabled", false)) {
+                    val reality = tls.optJSONObject("reality")
+                    if (reality != null && reality.optBoolean("enabled", false)) {
+                        q.add("security=reality")
+                        reality.optString("public_key").takeIf { it.isNotEmpty() }?.let { q.add("pbk=${urlEnc(it)}") }
+                        reality.optString("short_id").takeIf { it.isNotEmpty() }?.let { q.add("sid=${urlEnc(it)}") }
+                    } else {
+                        q.add("security=tls")
+                    }
+                    tls.optString("server_name").takeIf { it.isNotEmpty() }?.let { q.add("sni=${urlEnc(it)}") }
+                    tls.optJSONObject("utls")?.optString("fingerprint")?.takeIf { it.isNotEmpty() }?.let { q.add("fp=${urlEnc(it)}") }
+                    if (tls.optBoolean("insecure", false)) q.add("allowInsecure=1")
+                    tls.optJSONArray("alpn")?.takeIf { it.length() > 0 }?.let { arr ->
+                        val joined = (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotEmpty() }.joinToString(",")
+                        if (joined.isNotEmpty()) q.add("alpn=${urlEnc(joined)}")
+                    }
+                } else {
+                    q.add("security=none")
+                }
+                appendTransportParams(tr, q)
+                "vless://$uuid@$hostFmt:$port?${q.joinToString("&")}#$frag"
+            }
+            Protocol.HYSTERIA2 -> {
+                val pw = urlEnc(ob.optString("password"))
+                val q = mutableListOf<String>()
+                tls?.optString("server_name")?.takeIf { it.isNotEmpty() }?.let { q.add("sni=${urlEnc(it)}") }
+                if (tls?.optBoolean("insecure", false) == true) q.add("insecure=1")
+                ob.optJSONObject("obfs")?.let { o ->
+                    o.optString("type").takeIf { it.isNotEmpty() }?.let { q.add("obfs=${urlEnc(it)}") }
+                    o.optString("password").takeIf { it.isNotEmpty() }?.let { q.add("obfs-password=${urlEnc(it)}") }
+                }
+                val qs = if (q.isNotEmpty()) "?${q.joinToString("&")}" else ""
+                "hysteria2://$pw@$hostFmt:$port$qs#$frag"
+            }
+            Protocol.TROJAN -> {
+                val pw = urlEnc(ob.optString("password"))
+                val q = mutableListOf<String>()
+                val net = tr?.optString("type")?.ifEmpty { null } ?: "tcp"
+                if (net != "tcp") q.add("type=$net")
+                tls?.optString("server_name")?.takeIf { it.isNotEmpty() }?.let { q.add("sni=${urlEnc(it)}") }
+                if (tls?.optBoolean("insecure", false) == true) q.add("allowInsecure=1")
+                appendTransportParams(tr, q)
+                val qs = if (q.isNotEmpty()) "?${q.joinToString("&")}" else ""
+                "trojan://$pw@$hostFmt:$port$qs#$frag"
+            }
+            Protocol.VMESS -> {
+                val v = JSONObject()
+                    .put("v", "2")
+                    .put("ps", node.name)
+                    .put("add", server)
+                    .put("port", port.toString())
+                    .put("id", ob.optString("uuid"))
+                    .put("aid", ob.optInt("alter_id", 0).toString())
+                    .put("scy", ob.optString("security", "auto"))
+                    .put("net", tr?.optString("type")?.ifEmpty { null } ?: "tcp")
+                    .put("type", "none")
+                    .put("tls", if (tls?.optBoolean("enabled", false) == true) "tls" else "")
+                tls?.optString("server_name")?.takeIf { it.isNotEmpty() }?.let { v.put("sni", it) }
+                if (tr != null) {
+                    tr.optString("path").takeIf { it.isNotEmpty() }?.let { v.put("path", it) }
+                    val h = tr.optJSONObject("headers")?.optString("Host")?.ifEmpty { null }
+                        ?: tr.optString("host").ifEmpty { null }
+                    if (h != null) v.put("host", h)
+                }
+                val b64 = Base64.encodeToString(v.toString().toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+                "vmess://$b64"
+            }
+            Protocol.SHADOWSOCKS -> {
+                val creds = "${ob.optString("method")}:${ob.optString("password")}"
+                val b64 = Base64.encodeToString(creds.toByteArray(Charsets.UTF_8), Base64.NO_WRAP or Base64.URL_SAFE)
+                "ss://$b64@$hostFmt:$port#$frag"
+            }
+            Protocol.TUIC -> {
+                val uuid = urlEnc(ob.optString("uuid"))
+                val pw = urlEnc(ob.optString("password"))
+                val q = mutableListOf<String>()
+                ob.optString("congestion_control").takeIf { it.isNotEmpty() }?.let { q.add("congestion_control=$it") }
+                tls?.optString("server_name")?.takeIf { it.isNotEmpty() }?.let { q.add("sni=${urlEnc(it)}") }
+                if (tls?.optBoolean("insecure", false) == true) q.add("allow_insecure=1")
+                q.add("alpn=h3")
+                "tuic://$uuid:$pw@$hostFmt:$port?${q.joinToString("&")}#$frag"
+            }
+        }
+    }.getOrElse { node.singboxOutboundJson }
+
+    private fun appendTransportParams(tr: JSONObject?, q: MutableList<String>) {
+        if (tr == null) return
+        when (tr.optString("type").lowercase()) {
+            "ws" -> {
+                tr.optString("path").takeIf { it.isNotEmpty() }?.let { q.add("path=${urlEnc(it)}") }
+                tr.optJSONObject("headers")?.optString("Host")?.takeIf { it.isNotEmpty() }?.let { q.add("host=${urlEnc(it)}") }
+            }
+            "grpc" -> {
+                tr.optString("service_name").takeIf { it.isNotEmpty() }?.let { q.add("serviceName=${urlEnc(it)}") }
+            }
+            "httpupgrade" -> {
+                tr.optString("path").takeIf { it.isNotEmpty() }?.let { q.add("path=${urlEnc(it)}") }
+                tr.optString("host").takeIf { it.isNotEmpty() }?.let { q.add("host=${urlEnc(it)}") }
+            }
+        }
+    }
+
+    private fun urlEnc(s: String): String =
+        runCatching { URLEncoder.encode(s, "UTF-8").replace("+", "%20") }.getOrDefault(s)
 }

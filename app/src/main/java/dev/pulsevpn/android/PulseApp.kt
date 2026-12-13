@@ -18,6 +18,9 @@ class PulseApp : Application() {
         db = PulseDb(this)
         fetcher = SubscriptionFetcher(db)
         controller = VpnEngineController(this, db, fetcher)
+        fetcher.proxyPortProvider = {
+            if (controller.isConnected()) db.loadSettings().mixedPort else null
+        }
         controller.warmUpOnStart()
     }
 }

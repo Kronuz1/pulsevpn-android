@@ -62,6 +62,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     val multiIpCheck = controller.multiIpCheck
     val logs = controller.logs
     val lastConfigJson = controller.lastConfigJson
+    val speedHistory = controller.speedHistory
 
     var onNeedVpnPermission: ((pendingNodeId: String?) -> Unit)? = null
     private var appSplitReconnectJob: Job? = null
@@ -336,6 +337,38 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun renameSubscription(id: String, newName: String) {
+        val clean = newName.trim()
+        if (clean.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            db.updateSubscriptionMeta(id, name = clean)
+            reloadAll()
+            withContext(Dispatchers.Main) { showToast("Переименовано: $clean") }
+        }
+    }
+
+    fun deleteDeadNodes() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val removed = db.deleteDeadNodes()
+            reloadAll()
+            withContext(Dispatchers.Main) {
+                if (removed > 0) showToast("Удалено мёртвых узлов: $removed")
+                else showToast("Мёртвых узлов нет")
+            }
+        }
+    }
+
+    fun resetCooldowns() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cleared = db.clearAllCooldowns()
+            reloadAll()
+            withContext(Dispatchers.Main) {
+                if (cleared > 0) showToast("Сброшен cooldown у $cleared узлов")
+                else showToast("Нет узлов в cooldown")
+            }
+        }
+    }
+
     fun refreshSubscriptions(ids: Set<String>? = null) {
         viewModelScope.launch {
             _busyAction.value = "subs"
@@ -370,9 +403,24 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
             _busyAction.value = "scan"
             val res = controller.selector.scanAllNodes(db.loadSettings())
             _busyAction.value = null
-            showToast("Сканирование: ${res.aliveFound} живых из ${res.total}")
+            showToast(res.phase)
             reloadAll()
         }
+    }
+
+    fun scanSubscription(subId: String) {
+        viewModelScope.launch {
+            _busyAction.value = "scan"
+            val res = controller.selector.scanAllNodes(db.loadSettings(), onlySubId = subId)
+            _busyAction.value = null
+            showToast(res.phase)
+            reloadAll()
+        }
+    }
+
+    fun cancelScan() {
+        controller.selector.cancelScan()
+        showToast("Остановка сканирования...")
     }
 
     fun checkIpNow() {
@@ -391,7 +439,9 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     fun updateRulesets() {
         viewModelScope.launch {
             _busyAction.value = "rulesets"
-            val cnt = RuleSetManager.updateAll(controller.rulesetsDir, db.loadSettings().adblockEnabled)
+            val s = db.loadSettings()
+            val port = if (controller.isConnected()) s.mixedPort else null
+            val cnt = RuleSetManager.updateAll(controller.rulesetsDir, s.adblockEnabled, proxyPort = port)
             _busyAction.value = null
             _rulesetStatus.value = RuleSetManager.statusMap(controller.rulesetsDir)
             showToast("Обновлено .srs баз: $cnt")
@@ -438,12 +488,14 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
                     line.startsWith("hy2://", true) ||
                     line.startsWith("hysteria2://", true) ||
                     line.startsWith("vmess://", true) ||
-                    line.startsWith("trojan://", true)
+                    line.startsWith("trojan://", true) ||
+                    line.startsWith("ss://", true) ||
+                    line.startsWith("tuic://", true)
             }
         when {
             lines.size > 1 -> addSubscriptionsBulk(lines)
             lines.size == 1 -> addSubscription("", lines.first())
-            else -> showToast("Не найдено ссылок подписок или ключей (vless/hy2/vmess/trojan)", isError = true)
+            else -> showToast("Не найдено ссылок подписок или ключей (vless/hy2/vmess/trojan/ss/tuic)", isError = true)
         }
     }
 

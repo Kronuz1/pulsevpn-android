@@ -7,7 +7,9 @@ enum class Protocol(val wire: String, val label: String) {
     VLESS("vless", "VLESS"),
     HYSTERIA2("hysteria2", "HY2"),
     VMESS("vmess", "VMess"),
-    TROJAN("trojan", "Trojan");
+    TROJAN("trojan", "Trojan"),
+    SHADOWSOCKS("shadowsocks", "SS"),
+    TUIC("tuic", "TUIC");
 
     companion object {
         fun fromWire(s: String): Protocol = when (s.lowercase()) {
@@ -15,6 +17,8 @@ enum class Protocol(val wire: String, val label: String) {
             "hysteria2", "hy2" -> HYSTERIA2
             "vmess" -> VMESS
             "trojan" -> TROJAN
+            "shadowsocks", "ss" -> SHADOWSOCKS
+            "tuic" -> TUIC
             else -> VLESS
         }
     }
@@ -104,6 +108,7 @@ data class AutoSelectSettings(
     val failoverThreshold: Int = 2,
     val cooldownMins: Int = 10,
     val pauseOnScreenOff: Boolean = true,
+    val preferredCountries: List<String> = emptyList(),
     val excludedCountries: List<String> = emptyList(),
     val excludedKeywords: List<String> = listOf(
         "expire", "traffic", "reset", "remaining",

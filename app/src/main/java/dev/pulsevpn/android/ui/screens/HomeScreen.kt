@@ -5,6 +5,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -57,7 +58,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -79,6 +85,7 @@ import dev.pulsevpn.android.ui.components.GlassHeroCard
 import dev.pulsevpn.android.ui.components.GlassToggle
 import dev.pulsevpn.android.ui.theme.LocalPulsePalette
 import dev.pulsevpn.android.ui.theme.accentSwatchColor
+import dev.pulsevpn.android.ui.theme.formatBytes
 import dev.pulsevpn.android.ui.theme.formatDuration
 import dev.pulsevpn.android.ui.theme.formatSpeed
 import dev.pulsevpn.android.ui.theme.latencyColor
@@ -88,6 +95,7 @@ import kotlinx.coroutines.delay
 fun HomeScreen(
     settings: AppSettings,
     status: EngineStatus,
+    speedHistory: List<Long>,
     subscriptions: List<Subscription>,
     nodes: List<ProxyNode>,
     scanProgress: ScanProgress,
@@ -369,6 +377,48 @@ fun HomeScreen(
                             .background(p.danger.copy(alpha = 0.12f))
                             .padding(horizontal = 10.dp, vertical = 6.dp)
                     )
+                }
+
+                // Minimalist Live Speed Sparkline & Session Traffic Strip (when connected)
+                if (isConnected) {
+                    Spacer(Modifier.height(12.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(p.cardSubtle)
+                            .border(1.dp, p.border, RoundedCornerShape(14.dp))
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        SpeedSparkline(
+                            samples = speedHistory,
+                            lineColor = p.accent,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(30.dp)
+                        )
+                        Column(horizontalAlignment = Alignment.End) {
+                            Text(
+                                text = "↓ ${formatSpeed(status.downBps)} · ↑ ${formatSpeed(status.upBps)}",
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.SemiBold,
+                                color = p.accentText,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                            Text(
+                                text = "Сессия: ↓${formatBytes(status.totalDown)} · ↑${formatBytes(status.totalUp)}",
+                                fontSize = 9.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = p.textSecondary,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
                 }
 
                 // Quick Backup Server Chips
@@ -896,5 +946,51 @@ private fun QuickToggleTile(
         }
         Spacer(Modifier.width(8.dp))
         GlassToggle(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun SpeedSparkline(
+    samples: List<Long>,
+    lineColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        val pts = if (samples.size >= 2) samples else listOf(0L, 0L)
+        val maxVal = (pts.maxOrNull() ?: 0L).coerceAtLeast(16_384L).toFloat()
+        val w = size.width
+        val h = size.height
+        val stepX = w / (pts.size - 1).coerceAtLeast(1)
+
+        val linePath = Path()
+        val fillPath = Path()
+
+        pts.forEachIndexed { i, v ->
+            val x = i * stepX
+            val ratio = (v.toFloat() / maxVal).coerceIn(0f, 1f)
+            val y = h - (ratio * (h - 4f)) - 2f
+            if (i == 0) {
+                linePath.moveTo(x, y)
+                fillPath.moveTo(x, h)
+                fillPath.lineTo(x, y)
+            } else {
+                linePath.lineTo(x, y)
+                fillPath.lineTo(x, y)
+            }
+        }
+        fillPath.lineTo(w, h)
+        fillPath.close()
+
+        drawPath(
+            path = fillPath,
+            brush = Brush.verticalGradient(
+                colors = listOf(lineColor.copy(alpha = 0.25f), Color.Transparent)
+            )
+        )
+        drawPath(
+            path = linePath,
+            color = lineColor,
+            style = Stroke(width = 2.5f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        )
     }
 }
