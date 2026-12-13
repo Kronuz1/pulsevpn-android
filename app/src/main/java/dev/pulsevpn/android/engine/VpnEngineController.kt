@@ -76,6 +76,9 @@ class VpnEngineController(
 
     private var monitorJob: Job? = null
     private var ipCheckJob: Job? = null
+    private var bgMaintenanceJob: Job? = null
+    @Volatile private var lastBgScanAtSec: Long = 0L
+    @Volatile private var lastBgSubRefreshAtSec: Long = 0L
     private val jsonCodec = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
 
     fun pushLog(level: String, source: String, message: String) {
@@ -188,16 +191,30 @@ class VpnEngineController(
         if (settings.autoSelectEnabled && requestedNodeId == null && freshAlive < 5 && !isConnected()) {
             pushLog("info", "selector", "Автопилот: быстрый подбор первого живого сервера (остальные досканируются в фоне)...")
             val quickReady = CompletableDeferred<Unit>()
-            scope.launch {
+            bgMaintenanceJob?.cancel()
+            bgMaintenanceJob = scope.launch {
                 try {
-                    selector.scanAllNodes(settings, onQuickReady = {
+                    val result = selector.scanAllNodes(settings, onQuickReady = {
                         if (!quickReady.isCompleted) quickReady.complete(Unit)
                     })
+                    lastBgScanAtSec = System.currentTimeMillis() / 1000
+                    // Smart post-scan upgrade: if early pool was thin (< 10 live) and full scan found
+                    // plenty of fresh fast servers, smoothly upgrade the active pool once!
+                    if (isConnected() && !manualChoiceActive && result.aliveFound >= 12) {
+                        val curAliveInPool = activePoolIds.mapNotNull { db.getNode(it) }.count { it.alive && !it.excluded }
+                        val curLat = _status.value.activeNode?.latencyMs ?: 9999
+                        val bestInDb = selector.buildActivePool(db.loadSettings()).firstOrNull { it.alive }
+                        val muchFaster = bestInDb?.latencyMs != null && curLat - bestInDb.latencyMs >= 160
+                        if (curAliveInPool < 10 || muchFaster) {
+                            pushLog("info", "selector", "Автопилот: фоновый скан нашёл ${result.aliveFound} живых — обновляем пул до Топ-35...")
+                            connectAutopilot(null)
+                        }
+                    }
                 } finally {
                     if (!quickReady.isCompleted) quickReady.complete(Unit)
                 }
             }
-            // Wait only until the first fast batch finds live nodes (~5-8s), then connect immediately!
+            // Wait only until the first fast batch finds live nodes (~6-10s), then connect immediately!
             quickReady.await()
             pool = selector.buildActivePool(settings)
         }
@@ -450,6 +467,10 @@ class VpnEngineController(
     private fun startMonitorLoop() {
         monitorJob?.cancel()
         monitorJob = scope.launch {
+            val connectedAtSec = System.currentTimeMillis() / 1000
+            if (lastBgScanAtSec == 0L) lastBgScanAtSec = connectedAtSec
+            if (lastBgSubRefreshAtSec == 0L) lastBgSubRefreshAtSec = connectedAtSec
+
             // Initial pool probe right after connecting so backup chips populate immediately
             delay(900)
             runCatching { testActivePoolNow() }
@@ -460,7 +481,7 @@ class VpnEngineController(
                 delay(intervalMs)
                 if (!isConnected()) break
 
-                // Battery saver: skip background pings while screen is off
+                // Battery saver: skip background pings & maintenance while screen is off
                 if (settings.autoSelect.pauseOnScreenOff && !isScreenOn) continue
 
                 val api = clashApi ?: continue
@@ -483,6 +504,63 @@ class VpnEngineController(
                         }
                     }
                     AutoSelector.EvalDecision.Keep -> {}
+                }
+
+                // === 24/7 Autonomous Self-Healing Maintenance (zero-touch while connected) ===
+                if (!settings.autoSelectEnabled || !isConnected()) continue
+                val nowSec = System.currentTimeMillis() / 1000
+
+                // 1) Scheduled background subscription refresh (uses proxy fallback, never drops VPN)
+                if (settings.subAutoUpdateHours > 0) {
+                    val subIntervalSec = settings.subAutoUpdateHours.coerceAtLeast(1) * 3600L
+                    if (nowSec - lastBgSubRefreshAtSec >= subIntervalSec) {
+                        lastBgSubRefreshAtSec = nowSec
+                        val autoIds = db.listSubscriptions()
+                            .filter { it.enabled && it.autoUpdate }
+                            .map { it.id }
+                            .toSet()
+                        if (autoIds.isNotEmpty()) {
+                            scope.launch {
+                                pushLog("info", "subs", "Автопилот 24/7: фоновое обновление ${autoIds.size} подписок...")
+                                runCatching { fetcher.refreshSubscriptions(autoIds) }
+                            }
+                        }
+                    }
+                }
+
+                // 2) Proactive background pool replenish when active pool drops to <= 5 live nodes
+                //    OR scheduled refresh every 90 min while screen is on (scans outside TUN, zero interruption)
+                val aliveInPool = pool.count { it.alive && !it.excluded }
+                val lowPool = aliveInPool <= 5 && (nowSec - lastBgScanAtSec >= 15 * 60)
+                val periodicDue = (nowSec - lastBgScanAtSec >= 90 * 60)
+                if ((lowPool || periodicDue) && !selector.scanProgress.value.running) {
+                    lastBgScanAtSec = nowSec
+                    val reason = if (lowPool) "в пуле осталось мало живых ($aliveInPool)" else "плановое освежение базы"
+                    bgMaintenanceJob?.cancel()
+                    bgMaintenanceJob = scope.launch {
+                        pushLog("info", "selector", "Автопилот 24/7: фоновый скан мимо VPN ($reason)...")
+                        val scanRes = runCatching { selector.scanAllNodes(db.loadSettings()) }.getOrNull()
+                        if (scanRes != null && isConnected() && !manualChoiceActive) {
+                            val freshNow = activePoolIds.mapNotNull { db.getNode(it) }.count { it.alive && !it.excluded }
+                            if (freshNow <= 2 && scanRes.aliveFound >= 6) {
+                                pushLog("info", "selector", "Автопилот 24/7: пересобираем пул со свежими узлами (${scanRes.aliveFound} живых)...")
+                                connectAutopilot(null)
+                            }
+                        }
+                    }
+                }
+
+                // 3) If active pool is nearly dead (<= 2 live) AND DB already has fresh live nodes outside pool -> refresh pool!
+                if (aliveInPool <= 2 && !manualChoiceActive) {
+                    val curSet = activePoolIds.toSet()
+                    val freshOutside = db.listNodes(onlyEnabledSubs = true).count {
+                        it.alive && !it.excluded && it.id !in curSet && it.lastTested != null && (nowSec - it.lastTested < 60 * 60)
+                    }
+                    if (freshOutside >= 5) {
+                        pushLog("info", "selector", "Автопилот 24/7: пул истощён ($aliveInPool живых), подгружаем свежий Топ-35...")
+                        connectAutopilot(null)
+                        break
+                    }
                 }
             }
         }

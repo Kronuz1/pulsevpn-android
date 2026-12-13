@@ -267,7 +267,7 @@ fun HomeScreen(
                         StatusPulseDot(status.state)
                         Text(
                             text = when (status.state) {
-                                ConnectionState.CONNECTED -> "Подключено к:"
+                                ConnectionState.CONNECTED -> if (settings.autoSelectEnabled) "Автопилот · подключено к:" else "Подключено к:"
                                 ConnectionState.SCANNING -> "Подбор лучшего узла..."
                                 ConnectionState.CONNECTING -> "Подключение..."
                                 ConnectionState.RECONNECTING -> "Переподключение..."
