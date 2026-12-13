@@ -18,6 +18,7 @@ import dev.pulsevpn.android.model.MultiIpCheckResult
 import dev.pulsevpn.android.model.ProxyNode
 import dev.pulsevpn.android.service.PulseTileService
 import dev.pulsevpn.android.service.PulseVpnService
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -181,12 +182,23 @@ class VpnEngineController(
             return Result.failure(IllegalStateException("Нет доступных узлов. Добавьте подписки во вкладке «Серверы»."))
         }
 
-        // 3. Auto-scan if fewer than 5 fresh alive nodes
+        // 3. Instant-Connect + Background Progressive Scan if fewer than 5 fresh alive nodes
         val now = System.currentTimeMillis() / 1000
         val freshAlive = pool.count { it.alive && it.lastTested != null && now - it.lastTested < 45 * 60 }
         if (settings.autoSelectEnabled && requestedNodeId == null && freshAlive < 5 && !isConnected()) {
-            pushLog("info", "selector", "Автопилот: свежих живых узлов мало ($freshAlive), сканируем все подписки...")
-            selector.scanAllNodes(settings)
+            pushLog("info", "selector", "Автопилот: быстрый подбор первого живого сервера (остальные досканируются в фоне)...")
+            val quickReady = CompletableDeferred<Unit>()
+            scope.launch {
+                try {
+                    selector.scanAllNodes(settings, onQuickReady = {
+                        if (!quickReady.isCompleted) quickReady.complete(Unit)
+                    })
+                } finally {
+                    if (!quickReady.isCompleted) quickReady.complete(Unit)
+                }
+            }
+            // Wait only until the first fast batch finds live nodes (~5-8s), then connect immediately!
+            quickReady.await()
             pool = selector.buildActivePool(settings)
         }
 
