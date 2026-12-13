@@ -1,5 +1,6 @@
 package dev.pulsevpn.android.engine
 
+import android.util.Base64
 import dev.pulsevpn.android.data.RoutingPresets
 import dev.pulsevpn.android.model.AppSettings
 import dev.pulsevpn.android.model.DnsMode
@@ -22,7 +23,11 @@ object SingBoxConfigGen {
         runtimeDir: File
     ): String {
         val outbounds = JSONArray()
-        val poolTags = poolNodes.map { it.id }
+        val validPoolNodes = poolNodes.mapNotNull { node ->
+            val sanitized = runCatching { sanitizeAndValidateOutbound(JSONObject(node.singboxOutboundJson)) }.getOrNull()
+            if (sanitized != null) node to sanitized else null
+        }
+        val poolTags = validPoolNodes.map { it.first.id }
         val defaultTag = if (activeNodeId in poolTags) activeNodeId else poolTags.firstOrNull() ?: "direct"
 
         if (poolTags.isNotEmpty()) {
@@ -44,12 +49,9 @@ object SingBoxConfigGen {
             )
         }
 
-        for (node in poolNodes) {
-            runCatching {
-                val ob = sanitizeOutbound(JSONObject(node.singboxOutboundJson))
-                ob.put("tag", node.id)
-                outbounds.put(ob)
-            }
+        for ((node, ob) in validPoolNodes) {
+            ob.put("tag", node.id)
+            outbounds.put(ob)
         }
         outbounds.put(JSONObject().put("type", "direct").put("tag", "direct"))
 
@@ -284,9 +286,11 @@ object SingBoxConfigGen {
         val outbounds = JSONArray()
         for (node in nodes) {
             runCatching {
-                val ob = sanitizeOutbound(JSONObject(node.singboxOutboundJson))
-                ob.put("tag", node.id)
-                outbounds.put(ob)
+                val ob = sanitizeAndValidateOutbound(JSONObject(node.singboxOutboundJson))
+                if (ob != null) {
+                    ob.put("tag", node.id)
+                    outbounds.put(ob)
+                }
             }
         }
         outbounds.put(JSONObject().put("type", "direct").put("tag", "direct"))
@@ -383,11 +387,39 @@ object SingBoxConfigGen {
     }
 
     /**
-     * Defensive runtime sanitizer for persisted SQLite outbound JSONs:
-     * strips invalid/null VLESS flow, bogus "null" strings in TLS/reality/transport fields.
+     * Defensive runtime sanitizer & validator for persisted SQLite outbound JSONs:
+     * strips invalid/null VLESS flow, bogus "null" strings, and REJECTS (returns null)
+     * malformed nodes (e.g. invalid Reality public_key != 32 bytes, empty server/uuid/password)
+     * so one broken node in a 1500-node subscription can NEVER crash sing-box!
      */
-    fun sanitizeOutbound(ob: JSONObject): JSONObject {
+    fun sanitizeAndValidateOutbound(ob: JSONObject): JSONObject? {
         val type = ob.optString("type", "").lowercase()
+        val server = ob.optString("server", "").trim()
+        val port = ob.optInt("server_port", 0)
+        val hasMultiPorts = ob.optJSONArray("server_ports")?.let { it.length() > 0 } == true
+        if (server.isEmpty() || (port !in 1..65535 && !hasMultiPorts)) return null
+
+        when (type) {
+            "vless", "vmess" -> {
+                val uuid = if (ob.isNull("uuid")) "" else ob.optString("uuid", "").trim()
+                if (uuid.length < 8 || uuid.equals("null", true)) return null
+            }
+            "hysteria2", "trojan" -> {
+                val pw = if (ob.isNull("password")) "" else ob.optString("password", "").trim()
+                if (pw.isEmpty() || pw.equals("null", true)) return null
+            }
+            "shadowsocks" -> {
+                val method = if (ob.isNull("method")) "" else ob.optString("method", "").trim()
+                val pw = if (ob.isNull("password")) "" else ob.optString("password", "")
+                if (method.isEmpty() || pw.isEmpty()) return null
+            }
+            "tuic" -> {
+                val uuid = if (ob.isNull("uuid")) "" else ob.optString("uuid", "").trim()
+                if (uuid.length < 8) return null
+            }
+            else -> return null
+        }
+
         if (type == "vless" && ob.has("flow")) {
             val flow = if (ob.isNull("flow")) "" else ob.optString("flow", "").trim().removeSuffix("-udp443")
             if (flow.equals("xtls-rprx-vision", ignoreCase = true)) {
@@ -396,13 +428,25 @@ object SingBoxConfigGen {
                 ob.remove("flow")
             }
         }
+
         ob.optJSONObject("tls")?.let { tls ->
-            if (tls.has("server_name") && (tls.isNull("server_name") || tls.optString("server_name").equals("null", true))) {
-                tls.put("server_name", ob.optString("server", ""))
+            if (tls.has("server_name") && (tls.isNull("server_name") || tls.optString("server_name").equals("null", true) || tls.optString("server_name").isBlank())) {
+                tls.put("server_name", server)
             }
             tls.optJSONObject("reality")?.let { r ->
-                if (r.has("short_id") && (r.isNull("short_id") || r.optString("short_id").equals("null", true))) {
-                    r.remove("short_id")
+                if (r.optBoolean("enabled", false)) {
+                    val pbk = if (r.isNull("public_key")) "" else r.optString("public_key", "").trim()
+                    if (!isValidRealityPublicKey(pbk)) return null
+                    r.put("public_key", pbk)
+                    if (r.has("short_id")) {
+                        val sid = if (r.isNull("short_id")) "" else r.optString("short_id", "").trim()
+                        val validSid = sid.isNotEmpty() &&
+                            !sid.equals("null", true) &&
+                            sid.length <= 16 &&
+                            sid.length % 2 == 0 &&
+                            sid.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+                        if (validSid) r.put("short_id", sid) else r.remove("short_id")
+                    }
                 }
             }
             tls.optJSONObject("utls")?.let { u ->
@@ -412,5 +456,18 @@ object SingBoxConfigGen {
             }
         }
         return ob
+    }
+
+    private fun isValidRealityPublicKey(pbk: String): Boolean {
+        if (pbk.isEmpty() || pbk.equals("null", true)) return false
+        val padded = when (pbk.length % 4) {
+            2 -> "$pbk=="
+            3 -> "$pbk="
+            else -> pbk
+        }
+        val bytes = runCatching { Base64.decode(padded, Base64.URL_SAFE) }
+            .recoverCatching { Base64.decode(padded, Base64.DEFAULT) }
+            .getOrNull() ?: return false
+        return bytes.size == 32
     }
 }

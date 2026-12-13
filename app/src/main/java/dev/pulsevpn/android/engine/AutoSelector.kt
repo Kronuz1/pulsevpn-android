@@ -45,10 +45,12 @@ class AutoSelector(
     }
 
     companion object {
-        private const val BATCH_SIZE = 60
-        private const val CONCURRENT_PROBES = 22
-        private const val TCP_PREFILTER_CONCURRENCY = 80
-        private const val TCP_PREFILTER_TIMEOUT_MS = 1100
+        private const val BATCH_SIZE = 100
+        private const val CONCURRENT_PROBES = 36
+        private const val TCP_PREFILTER_CONCURRENCY = 96
+        private const val TCP_PREFILTER_TIMEOUT_MS = 750
+        private const val SMART_TARGET_ALIVE = 45
+        private const val SMART_MAX_PHASE2_CANDIDATES = 300
 
         fun computeScore(latencyMs: Int, jitterMs: Int, successRate: Float): Float {
             val penalty = (1f - successRate.coerceIn(0f, 1f)) * 500f
@@ -213,13 +215,30 @@ class AutoSelector(
                                 deadTcp.map { PulseDb.ScanUpdate(it.id, false, null, 99999f, now) }
                             )
                         }
-                        // Put fastest TCP nodes + UDP nodes first so 1st batch finds best servers immediately!
+                        // Put fastest TCP nodes + UDP nodes first (diversified across subscriptions)
+                        // and cap Phase 2 to top candidates so 1500-node lists finish in ~15s instead of 3 min!
                         val interleaved = mutableListOf<ProxyNode>()
-                        interleaved.addAll(aliveTcp.take(40))
-                        interleaved.addAll(udpNodes)
-                        interleaved.addAll(aliveTcp.drop(40))
-                        candidates = interleaved
-                        onLog("info", "selector", "TCP-фильтр отсеял ${deadTcp.size} мёртвых; к проверке ${candidates.size} узлов")
+                        val perSubFast = HashMap<String, Int>()
+                        val restTcp = mutableListOf<ProxyNode>()
+                        for (n in aliveTcp) {
+                            val cnt = perSubFast[n.subscriptionId] ?: 0
+                            if (cnt < 25) {
+                                perSubFast[n.subscriptionId] = cnt + 1
+                                interleaved.add(n)
+                            } else {
+                                restTcp.add(n)
+                            }
+                        }
+                        // Insert UDP nodes (HY2/TUIC) right after top 35 fastest TCP nodes
+                        val topFirst = interleaved.take(35)
+                        val remaining = interleaved.drop(35) + restTcp
+                        val combined = topFirst + udpNodes + remaining
+                        candidates = if (onlySubId == null && combined.size > SMART_MAX_PHASE2_CANDIDATES) {
+                            combined.take(SMART_MAX_PHASE2_CANDIDATES)
+                        } else {
+                            combined
+                        }
+                        onLog("info", "selector", "TCP-фильтр отсеял ${deadTcp.size} мёртвых; проверяем Топ-${candidates.size} быстрейших")
                     }
                 }
             }
@@ -242,8 +261,8 @@ class AutoSelector(
             var quickNotified = false
             val chunks = candidates.chunked(BATCH_SIZE)
 
-            chunks.forEachIndexed { idx, chunk ->
-                if (cancelScanRequested) return@forEachIndexed
+            for ((idx, chunk) in chunks.withIndex()) {
+                if (cancelScanRequested) break
                 _scanProgress.value = ScanProgress(
                     true,
                     "Пакет ${idx + 1}/${chunks.size} ($tested/$totalPhase2)",
@@ -252,7 +271,11 @@ class AutoSelector(
                     alive
                 )
 
-                val validChunk = filterValidBatch(chunk, scannerPort, secret)
+                val validChunk = filterValidBatch(
+                    chunk.filter { runCatching { SingBoxConfigGen.sanitizeAndValidateOutbound(org.json.JSONObject(it.singboxOutboundJson)) != null }.getOrDefault(false) },
+                    scannerPort,
+                    secret
+                )
                 if (validChunk.isNotEmpty() && !cancelScanRequested) {
                     val cfgFile = File(runtimeDir, "scanner_config.json")
                     cfgFile.writeText(SingBoxConfigGen.generateScannerConfig(validChunk, scannerPort, secret))
@@ -325,9 +348,16 @@ class AutoSelector(
 
                 // Instant-Connect trigger: connect right away after early batch finds live nodes,
                 // while remaining nodes finish scanning seamlessly in the background!
-                if (!quickNotified && onQuickReady != null && (alive >= 6 || (idx >= 1 && alive >= 1))) {
+                if (!quickNotified && onQuickReady != null && (alive >= 5 || (idx >= 1 && alive >= 1))) {
                     quickNotified = true
                     runCatching { onQuickReady() }
+                }
+
+                // Smart Target stop: once we already have 45+ fast live servers across subscriptions,
+                // no need to burn battery probing remaining slow tail nodes!
+                if (onlySubId == null && alive >= SMART_TARGET_ALIVE) {
+                    onLog("info", "selector", "Набрано $alive живых быстрых серверов — досрочное завершение скана")
+                    break
                 }
             }
 

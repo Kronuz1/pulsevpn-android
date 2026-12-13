@@ -207,19 +207,29 @@ class VpnEngineController(
         } else {
             pool.first()
         }
-        val finalPool = if (pool.any { it.id == activeNode.id }) pool else listOf(activeNode) + pool
+        val rawPool = if (pool.any { it.id == activeNode.id }) pool else listOf(activeNode) + pool
+        val finalPool = rawPool.filter {
+            runCatching {
+                SingBoxConfigGen.sanitizeAndValidateOutbound(org.json.JSONObject(it.singboxOutboundJson)) != null
+            }.getOrDefault(false)
+        }
+        if (finalPool.isEmpty()) {
+            _status.value = _status.value.copy(state = ConnectionState.DISCONNECTED)
+            return Result.failure(IllegalStateException("В пуле нет валидных узлов — обновите подписки"))
+        }
+        val safeActiveNode = finalPool.firstOrNull { it.id == activeNode.id } ?: finalPool.first()
 
         _status.value = _status.value.copy(
             state = ConnectionState.CONNECTING,
-            activeNode = activeNode,
-            backupNodes = finalPool.filter { it.id != activeNode.id }.take(3),
+            activeNode = safeActiveNode,
+            backupNodes = finalPool.filter { it.id != safeActiveNode.id }.take(3),
             poolCount = finalPool.size
         )
 
         val configJson = SingBoxConfigGen.generateMainConfig(
             settings = settings,
             poolNodes = finalPool,
-            activeNodeId = activeNode.id,
+            activeNodeId = safeActiveNode.id,
             rulesetsDir = rulesetsDir,
             runtimeDir = runtimeDir
         )
