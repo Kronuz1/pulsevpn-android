@@ -46,7 +46,7 @@ object SingBoxConfigGen {
 
         for (node in poolNodes) {
             runCatching {
-                val ob = JSONObject(node.singboxOutboundJson)
+                val ob = sanitizeOutbound(JSONObject(node.singboxOutboundJson))
                 ob.put("tag", node.id)
                 outbounds.put(ob)
             }
@@ -284,7 +284,7 @@ object SingBoxConfigGen {
         val outbounds = JSONArray()
         for (node in nodes) {
             runCatching {
-                val ob = JSONObject(node.singboxOutboundJson)
+                val ob = sanitizeOutbound(JSONObject(node.singboxOutboundJson))
                 ob.put("tag", node.id)
                 outbounds.put(ob)
             }
@@ -380,5 +380,37 @@ object SingBoxConfigGen {
         }
         if (detour != null) obj.put("detour", detour)
         return obj
+    }
+
+    /**
+     * Defensive runtime sanitizer for persisted SQLite outbound JSONs:
+     * strips invalid/null VLESS flow, bogus "null" strings in TLS/reality/transport fields.
+     */
+    fun sanitizeOutbound(ob: JSONObject): JSONObject {
+        val type = ob.optString("type", "").lowercase()
+        if (type == "vless" && ob.has("flow")) {
+            val flow = if (ob.isNull("flow")) "" else ob.optString("flow", "").trim().removeSuffix("-udp443")
+            if (flow.equals("xtls-rprx-vision", ignoreCase = true)) {
+                ob.put("flow", "xtls-rprx-vision")
+            } else {
+                ob.remove("flow")
+            }
+        }
+        ob.optJSONObject("tls")?.let { tls ->
+            if (tls.has("server_name") && (tls.isNull("server_name") || tls.optString("server_name").equals("null", true))) {
+                tls.put("server_name", ob.optString("server", ""))
+            }
+            tls.optJSONObject("reality")?.let { r ->
+                if (r.has("short_id") && (r.isNull("short_id") || r.optString("short_id").equals("null", true))) {
+                    r.remove("short_id")
+                }
+            }
+            tls.optJSONObject("utls")?.let { u ->
+                if (u.has("fingerprint") && (u.isNull("fingerprint") || u.optString("fingerprint").equals("null", true) || u.optString("fingerprint").isBlank())) {
+                    u.put("fingerprint", "chrome")
+                }
+            }
+        }
+        return ob
     }
 }

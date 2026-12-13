@@ -133,6 +133,21 @@ object Parsers {
         return out
     }
 
+    private fun JSONObject.cleanStr(key: String): String {
+        if (!has(key) || isNull(key)) return ""
+        val v = optString(key, "").trim()
+        return if (v.equals("null", ignoreCase = true)) "" else v
+    }
+
+    private fun sanitizeVlessFlow(raw: String?): String? {
+        val cleaned = raw?.trim()?.removeSuffix("-udp443") ?: return null
+        if (cleaned.isEmpty() || cleaned.equals("null", ignoreCase = true) || cleaned.equals("none", ignoreCase = true)) {
+            return null
+        }
+        // sing-box 1.14 only accepts xtls-rprx-vision for VLESS flow
+        return if (cleaned.equals("xtls-rprx-vision", ignoreCase = true)) "xtls-rprx-vision" else null
+    }
+
     private fun parseQuery(rawQuery: String?): Map<String, String> {
         if (rawQuery.isNullOrEmpty()) return emptyMap()
         val map = HashMap<String, String>()
@@ -228,7 +243,7 @@ object Parsers {
             .put("uuid", uuid)
             .put("packet_encoding", params["packetencoding"]?.ifEmpty { null } ?: "xudp")
 
-        params["flow"]?.trimEnd()?.removeSuffix("-udp443")?.takeIf { it.isNotEmpty() }?.let {
+        sanitizeVlessFlow(params["flow"])?.let {
             ob.put("flow", it)
         }
 
@@ -606,6 +621,10 @@ object Parsers {
                 val clean = JSONObject(obj.toString())
                 clean.remove("tag")
                 clean.remove("detour")
+                if (proto == Protocol.VLESS) {
+                    val f = sanitizeVlessFlow(clean.cleanStr("flow"))
+                    if (f != null) clean.put("flow", f) else clean.remove("flow")
+                }
                 out.add(
                     ProxyNode(
                         id = computeNodeId(proto, server, port, cred, sni, tr),
@@ -671,32 +690,32 @@ object Parsers {
         when (protoStr) {
             "vless" -> {
                 val vnext = settings.optJSONArray("vnext")?.optJSONObject(0) ?: return null
-                server = vnext.optString("address").takeIf { it.isNotEmpty() } ?: return null
+                server = vnext.cleanStr("address").takeIf { it.isNotEmpty() } ?: return null
                 port = vnext.optInt("port", 443)
                 val user = vnext.optJSONArray("users")?.optJSONObject(0) ?: return null
-                cred = user.optString("id").takeIf { it.isNotEmpty() } ?: return null
+                cred = user.cleanStr("id").takeIf { it.isNotEmpty() } ?: return null
                 proto = Protocol.VLESS
                 ob.put("type", "vless").put("server", server).put("server_port", port)
                     .put("uuid", cred).put("packet_encoding", "xudp")
-                user.optString("flow").removeSuffix("-udp443").takeIf { it.isNotEmpty() }?.let { ob.put("flow", it) }
+                sanitizeVlessFlow(user.cleanStr("flow"))?.let { ob.put("flow", it) }
             }
             "vmess" -> {
                 val vnext = settings.optJSONArray("vnext")?.optJSONObject(0) ?: return null
-                server = vnext.optString("address").takeIf { it.isNotEmpty() } ?: return null
+                server = vnext.cleanStr("address").takeIf { it.isNotEmpty() } ?: return null
                 port = vnext.optInt("port", 443)
                 val user = vnext.optJSONArray("users")?.optJSONObject(0) ?: return null
-                cred = user.optString("id").takeIf { it.isNotEmpty() } ?: return null
+                cred = user.cleanStr("id").takeIf { it.isNotEmpty() } ?: return null
                 proto = Protocol.VMESS
                 ob.put("type", "vmess").put("server", server).put("server_port", port)
                     .put("uuid", cred)
                     .put("alter_id", user.optInt("alterId", 0))
-                    .put("security", user.optString("security").ifEmpty { "auto" })
+                    .put("security", user.cleanStr("security").ifEmpty { "auto" })
             }
             "trojan" -> {
                 val srv = settings.optJSONArray("servers")?.optJSONObject(0) ?: return null
-                server = srv.optString("address").takeIf { it.isNotEmpty() } ?: return null
+                server = srv.cleanStr("address").takeIf { it.isNotEmpty() } ?: return null
                 port = srv.optInt("port", 443)
-                cred = srv.optString("password").takeIf { it.isNotEmpty() } ?: return null
+                cred = srv.cleanStr("password").takeIf { it.isNotEmpty() } ?: return null
                 proto = Protocol.TROJAN
                 ob.put("type", "trojan").put("server", server).put("server_port", port).put("password", cred)
             }
@@ -733,15 +752,15 @@ object Parsers {
                 else -> "tcp"
             }
 
-            when (stream.optString("security").lowercase()) {
+            when (stream.cleanStr("security").lowercase()) {
                 "reality" -> {
                     val rs = stream.optJSONObject("realitySettings") ?: return null
-                    val pbk = rs.optString("publicKey").takeIf { it.isNotEmpty() } ?: return null
-                    val sni = rs.optString("serverName").ifEmpty { server }
+                    val pbk = rs.cleanStr("publicKey").takeIf { it.isNotEmpty() } ?: return null
+                    val sni = rs.cleanStr("serverName").ifEmpty { server }
                     sniKey = sni
-                    val fp = rs.optString("fingerprint").ifEmpty { "chrome" }
+                    val fp = rs.cleanStr("fingerprint").ifEmpty { "chrome" }
                     val reality = JSONObject().put("enabled", true).put("public_key", pbk)
-                    rs.optString("shortId").takeIf { it.isNotEmpty() }?.let { reality.put("short_id", it) }
+                    rs.cleanStr("shortId").takeIf { it.isNotEmpty() }?.let { reality.put("short_id", it) }
                     ob.put(
                         "tls",
                         JSONObject().put("enabled", true).put("server_name", sni)
@@ -751,12 +770,12 @@ object Parsers {
                 }
                 "tls" -> {
                     val ts = stream.optJSONObject("tlsSettings")
-                    val sni = ts?.optString("serverName")?.ifEmpty { null } ?: server
+                    val sni = ts?.cleanStr("serverName")?.ifEmpty { null } ?: server
                     sniKey = sni
                     val tls = JSONObject().put("enabled", true).put("server_name", sni)
                     if (ts?.optBoolean("allowInsecure", false) == true) tls.put("insecure", true)
                     ts?.optJSONArray("alpn")?.takeIf { it.length() > 0 }?.let { tls.put("alpn", it) }
-                    ts?.optString("fingerprint")?.takeIf { it.isNotEmpty() }?.let {
+                    ts?.cleanStr("fingerprint")?.takeIf { it.isNotEmpty() }?.let {
                         tls.put("utls", JSONObject().put("enabled", true).put("fingerprint", it))
                     }
                     ob.put("tls", tls)
@@ -796,7 +815,7 @@ object Parsers {
                     val uuid = p["uuid"]?.toString()?.takeIf { it.isNotEmpty() } ?: continue
                     ob.put("type", "vless").put("server", server).put("server_port", port)
                         .put("uuid", uuid).put("packet_encoding", "xudp")
-                    p["flow"]?.toString()?.removeSuffix("-udp443")?.takeIf { it.isNotEmpty() }?.let { ob.put("flow", it) }
+                    sanitizeVlessFlow(p["flow"]?.toString())?.let { ob.put("flow", it) }
                     val sni = (p["servername"] ?: p["sni"])?.toString()?.ifEmpty { null }
                     val realityOpts = p["reality-opts"] as? Map<String, Any?>
                     if (p["tls"] == true || realityOpts != null) {
