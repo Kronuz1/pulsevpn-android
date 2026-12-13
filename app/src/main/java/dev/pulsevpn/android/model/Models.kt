@@ -96,8 +96,8 @@ data class ProxyNode(
 @Serializable
 data class AutoSelectSettings(
     val poolSize: Int = 25,
-    val testUrl: String = "https://www.gstatic.com/generate_204",
-    val secondaryTestUrl: String = "https://cp.cloudflare.com/generate_204",
+    val testUrl: String = "http://cp.cloudflare.com/generate_204",
+    val secondaryTestUrl: String = "http://www.gstatic.com/generate_204",
     val checkIntervalSecs: Int = 30,
     val hysteresisMs: Int = 80,
     val hysteresisStreak: Int = 3,

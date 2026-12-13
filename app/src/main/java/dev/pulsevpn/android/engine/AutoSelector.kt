@@ -40,6 +40,16 @@ class AutoSelector(
             val penalty = (1f - successRate.coerceIn(0f, 1f)) * 500f
             return latencyMs + jitterMs * 1.5f + penalty
         }
+
+        /**
+         * Avoid double-TLS overhead during URL-test (VPN tunnel itself is already encrypted).
+         * Converts legacy default HTTPS generate_204 URLs to HTTP for true RTT (matches Throne/NekoBox).
+         */
+        fun normalizeProbeUrl(url: String): String = when (url.trim()) {
+            "https://www.gstatic.com/generate_204" -> "http://www.gstatic.com/generate_204"
+            "https://cp.cloudflare.com/generate_204" -> "http://cp.cloudflare.com/generate_204"
+            else -> url.trim().ifEmpty { "http://cp.cloudflare.com/generate_204" }
+        }
     }
 
     fun buildActivePool(settings: AppSettings): List<ProxyNode> {
@@ -151,14 +161,18 @@ class AutoSelector(
                         if (ready) {
                             val sem = Semaphore(CONCURRENT_PROBES)
                             val now = System.currentTimeMillis() / 1000
+                            val probeUrl = normalizeProbeUrl(settings.autoSelect.testUrl)
                             val updates = coroutineScope {
                                 validChunk.map { node ->
                                     async {
                                         sem.withPermit {
-                                            val r = api.testDelay(node.id, settings.autoSelect.testUrl, 3000)
+                                            val r = api.testDelay(node.id, probeUrl, 3000)
                                             r.fold(
                                                 onSuccess = { ms ->
-                                                    PulseDb.ScanUpdate(node.id, true, ms, computeScore(ms, 0, 0.85f), now)
+                                                    // Quick 2nd warm probe so cold DNS/handshake doesn't inflate latency
+                                                    val warmMs = api.testDelay(node.id, probeUrl, 2500).getOrNull()
+                                                    val finalMs = if (warmMs != null) minOf(ms, warmMs) else ms
+                                                    PulseDb.ScanUpdate(node.id, true, finalMs, computeScore(finalMs, 0, 0.85f), now)
                                                 },
                                                 onFailure = {
                                                     PulseDb.ScanUpdate(node.id, false, null, 99999f, now)
@@ -195,15 +209,18 @@ class AutoSelector(
         val cooldownSecs = settings.autoSelect.cooldownMins * 60L
         val sem = Semaphore(10)
 
+        val url1 = normalizeProbeUrl(settings.autoSelect.testUrl)
+        val url2 = settings.autoSelect.secondaryTestUrl.takeIf { it.isNotBlank() }?.let { normalizeProbeUrl(it) }
         val measured = coroutineScope {
             poolIds.map { id ->
                 async {
                     sem.withPermit {
-                        val r1 = api.testDelay(id, settings.autoSelect.testUrl, 3200)
-                        val res = if (r1.isSuccess && settings.autoSelect.secondaryTestUrl.isNotBlank()) {
+                        val r1 = api.testDelay(id, url1, 3000)
+                        val res = if (r1.isSuccess && url2 != null) {
                             val ms1 = r1.getOrThrow()
-                            val r2 = api.testDelay(id, settings.autoSelect.secondaryTestUrl, 3200)
-                            Result.success(r2.fold({ (ms1 + it) / 2 }, { ms1 + 120 }))
+                            val r2 = api.testDelay(id, url2, 3000)
+                            // Take the cleaner/warmer RTT of the two probes instead of inflating with cold-start spike
+                            Result.success(r2.fold({ minOf(ms1, it) }, { ms1 + 60 }))
                         } else r1
                         id to res
                     }
@@ -216,9 +233,14 @@ class AutoSelector(
             val node = db.getNode(id) ?: continue
             val next = res.fold(
                 onSuccess = { ms ->
-                    val prevLat = node.latencyMs ?: ms
-                    val jitter = abs(ms - prevLat)
-                    val emaLat = (prevLat * 0.5f + ms * 0.5f).toInt()
+                    val prevLat = node.latencyMs
+                    // If previous latency was inflated by cold-start/legacy HTTPS (>1.6x current), snap cleanly
+                    val emaLat = if (prevLat == null || prevLat > (ms * 1.6f).toInt()) {
+                        ms
+                    } else {
+                        (prevLat * 0.35f + ms * 0.65f).toInt()
+                    }
+                    val jitter = if (prevLat == null || prevLat > (ms * 1.6f).toInt()) 0 else abs(ms - prevLat)
                     val emaJit = ((node.jitterMs ?: jitter) * 0.6f + jitter * 0.4f).toInt()
                     val sr = (node.successRate * 0.75f + 0.25f).coerceIn(0f, 1f)
                     val score = computeScore(emaLat, emaJit, sr)

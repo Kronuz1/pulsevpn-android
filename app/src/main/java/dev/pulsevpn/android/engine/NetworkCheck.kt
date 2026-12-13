@@ -40,13 +40,16 @@ object NetworkCheck {
             val p1 = async { probeIpWho(client) }
             val p2 = async { probeIpApi(client) }
             val p3 = async { probeIpSb(client) }
-            val p4 = async { probePing(client, "Cloudflare", "https://cp.cloudflare.com/generate_204") }
-            val p5 = async { probePing(client, "Google / YT", "https://www.gstatic.com/generate_204") }
+            val p4 = async { probePing(client, "Cloudflare", "http://cp.cloudflare.com/generate_204") }
+            val p5 = async { probePing(client, "Google / YT", "http://www.gstatic.com/generate_204") }
             val dns = async { probeDnsLeak(dnsClient) }
 
             val sites = listOf(p1.await(), p2.await(), p3.await(), p4.await(), p5.await())
             val primary = sites.firstOrNull { it.kind == "geoip" && it.ok && it.ip != null }
-            val lats = sites.filter { it.ok && it.latencyMs != null }.mapNotNull { it.latencyMs }
+            // Average ping is computed from real ping endpoints (Cloudflare + Google/YT), not slow GeoIP APIs
+            val pingLats = sites.filter { it.kind == "ping" && it.ok && it.latencyMs != null }.mapNotNull { it.latencyMs }
+            val fallbackLats = sites.filter { it.ok && it.latencyMs != null }.mapNotNull { it.latencyMs }
+            val lats = pingLats.ifEmpty { fallbackLats }
             val avg = if (lats.isEmpty()) null else lats.sum() / lats.size
 
             var dnsInfo = dns.await()
@@ -149,14 +152,30 @@ object NetworkCheck {
     }
 
     private fun probePing(client: OkHttpClient, label: String, url: String): SiteCheckItem {
-        val start = System.currentTimeMillis()
         return runCatching {
-            val req = Request.Builder().url(url).header("User-Agent", "PulseVPN-Android/1.0").build()
-            client.newCall(req).execute().use { resp ->
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", "PulseVPN-Android/1.1")
+                .header("Connection", "keep-alive")
+                .build()
+            // 1st request warms up keep-alive TCP/tunnel connection & DNS cache
+            val t0 = System.currentTimeMillis()
+            val firstMs = client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful && resp.code != 204) error("HTTP ${resp.code}")
-                val ms = (System.currentTimeMillis() - start).toInt()
-                SiteCheckItem(label, "ping", true, latencyMs = ms)
+                resp.body?.bytes()
+                (System.currentTimeMillis() - t0).toInt()
             }
+            // 2nd request over warm keep-alive measures true 1x RTT
+            val t1 = System.currentTimeMillis()
+            val warmMs = runCatching {
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful && resp.code != 204) error("HTTP ${resp.code}")
+                    resp.body?.bytes()
+                    (System.currentTimeMillis() - t1).toInt()
+                }
+            }.getOrNull()
+            val ms = if (warmMs != null) minOf(firstMs, warmMs) else firstMs
+            SiteCheckItem(label, "ping", true, latencyMs = ms)
         }.getOrElse { SiteCheckItem(label, "ping", false, error = it.message) }
     }
 
