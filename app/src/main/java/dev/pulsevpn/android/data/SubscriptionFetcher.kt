@@ -1,0 +1,220 @@
+package dev.pulsevpn.android.data
+
+import dev.pulsevpn.android.model.Subscription
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.net.URI
+import java.util.concurrent.TimeUnit
+
+data class SubRefreshSummary(
+    val updated: Int,
+    val failed: Int,
+    val uniqueNodes: Int,
+    val errors: List<String>
+)
+
+data class BulkAddSummary(
+    val added: Int,
+    val skippedDuplicates: Int,
+    val failed: Int
+)
+
+class SubscriptionFetcher(private val db: PulseDb) {
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
+
+    suspend fun refreshSubscriptions(targetIds: Set<String>? = null): SubRefreshSummary = withContext(Dispatchers.IO) {
+        val all = db.listSubscriptions()
+        val targets = if (targetIds != null) {
+            all.filter { it.id in targetIds }
+        } else {
+            all.filter { it.enabled }
+        }
+
+        val results = coroutineScope {
+            targets.map { sub ->
+                async { sub to fetchSingle(sub) }
+            }.awaitAll()
+        }
+
+        var updated = 0
+        var failed = 0
+        val errors = mutableListOf<String>()
+        val now = System.currentTimeMillis() / 1000
+
+        for ((sub, res) in results) {
+            res.onSuccess { fetched ->
+                if (fetched.detectedTitle != null && isPlaceholderName(sub.name, sub.url)) {
+                    db.updateSubscriptionMeta(sub.id, name = fetched.detectedTitle)
+                } else if (sub.name == "Автоопределение...") {
+                    db.updateSubscriptionMeta(sub.id, name = fallbackHostName(sub.url))
+                }
+                db.replaceSubscriptionNodes(sub.id, fetched.nodes)
+                db.updateSubscriptionFetchInfo(
+                    id = sub.id,
+                    lastUpdated = now,
+                    upload = fetched.upload,
+                    download = fetched.download,
+                    total = fetched.total,
+                    expire = fetched.expire,
+                    lastError = null
+                )
+                updated++
+            }.onFailure { err ->
+                if (sub.name == "Автоопределение...") {
+                    db.updateSubscriptionMeta(sub.id, name = fallbackHostName(sub.url))
+                }
+                val msg = err.message ?: "Ошибка сети"
+                db.updateSubscriptionFetchInfo(
+                    id = sub.id,
+                    lastUpdated = now,
+                    upload = sub.uploadBytes,
+                    download = sub.downloadBytes,
+                    total = sub.totalBytes,
+                    expire = sub.expireAt,
+                    lastError = msg
+                )
+                errors.add("${sub.name}: $msg")
+                failed++
+            }
+        }
+
+        val unique = db.listNodes(onlyEnabledSubs = true).size
+        SubRefreshSummary(updated, failed, unique, errors)
+    }
+
+    suspend fun addSingle(name: String, url: String): Result<Subscription> = withContext(Dispatchers.IO) {
+        val cleanUrl = url.trim()
+        if (cleanUrl.isEmpty()) return@withContext Result.failure(IllegalArgumentException("URL не может быть пустым"))
+        val existing = db.findSubscriptionByUrl(cleanUrl)
+        if (existing != null) {
+            return@withContext Result.failure(IllegalStateException("Эта подписка уже добавлена («${existing.name}»)"))
+        }
+        val cleanName = name.trim().ifEmpty { "Автоопределение..." }
+        val sub = db.addSubscription(cleanName, cleanUrl)
+        refreshSubscriptions(setOf(sub.id))
+        val updated = db.listSubscriptions().firstOrNull { it.id == sub.id } ?: sub
+        Result.success(updated)
+    }
+
+    suspend fun addBulk(urls: List<String>): BulkAddSummary = withContext(Dispatchers.IO) {
+        val addedIds = mutableSetOf<String>()
+        var skipped = 0
+        var failed = 0
+        for (raw in urls) {
+            val clean = raw.trim()
+            if (clean.isEmpty() || clean.startsWith("#")) continue
+            if (db.findSubscriptionByUrl(clean) != null) {
+                skipped++
+                continue
+            }
+            runCatching { db.addSubscription("Автоопределение...", clean) }
+                .onSuccess { addedIds.add(it.id) }
+                .onFailure { failed++ }
+        }
+        if (addedIds.isNotEmpty()) {
+            val res = refreshSubscriptions(addedIds)
+            failed += res.failed
+        }
+        BulkAddSummary(addedIds.size, skipped, failed)
+    }
+
+    private data class FetchedSub(
+        val nodes: List<dev.pulsevpn.android.model.ProxyNode>,
+        val upload: Long?,
+        val download: Long?,
+        val total: Long?,
+        val expire: Long?,
+        val detectedTitle: String?
+    )
+
+    private fun fetchSingle(sub: Subscription): Result<FetchedSub> = runCatching {
+        val trimmed = sub.url.trim()
+        if (trimmed.startsWith("vless://") || trimmed.startsWith("hy2://") ||
+            trimmed.startsWith("hysteria2://") || trimmed.startsWith("vmess://") ||
+            trimmed.startsWith("trojan://")
+        ) {
+            val nodes = Parsers.parseSubscriptionPayload(trimmed, sub.id, sub.name)
+            return@runCatching FetchedSub(nodes, null, null, null, null, null)
+        }
+
+        val req = Request.Builder()
+            .url(trimmed)
+            .header("User-Agent", "sing-box/1.14 PulseVPN-Android/1.0")
+            .build()
+
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) error("HTTP ${resp.code}")
+
+            var upload: Long? = null
+            var download: Long? = null
+            var total: Long? = null
+            var expire: Long? = null
+            resp.header("subscription-userinfo")?.split(';')?.forEach { part ->
+                val kv = part.trim().split('=', limit = 2)
+                if (kv.size == 2) {
+                    val v = kv[1].trim().toLongOrNull()
+                    when (kv[0].trim().lowercase()) {
+                        "upload" -> upload = v
+                        "download" -> download = v
+                        "total" -> total = v
+                        "expire" -> expire = v
+                    }
+                }
+            }
+
+            val headerTitle = listOf("profile-title", "name-title", "profile-name", "subscription-name")
+                .firstNotNullOfOrNull { h -> resp.header(itOrNull(h))?.let { Parsers.decodeTitleValue(it) } }
+                ?: extractContentDispositionTitle(resp.header("content-disposition"))
+
+            val body = resp.body?.string().orEmpty()
+            val detectedTitle = headerTitle ?: Parsers.extractTitleFromBody(body)
+            val nodes = Parsers.parseSubscriptionPayload(body, sub.id, sub.name)
+            if (nodes.isEmpty()) error("Подписка не содержит поддерживаемых узлов")
+
+            FetchedSub(nodes, upload, download, total, expire, detectedTitle)
+        }
+    }
+
+    private fun itOrNull(s: String) = s
+
+    private fun extractContentDispositionTitle(cd: String?): String? {
+        if (cd.isNullOrBlank()) return null
+        for (part in cd.split(';')) {
+            val p = part.trim()
+            val raw = when {
+                p.startsWith("filename*=", ignoreCase = true) ->
+                    p.substring(10).substringAfter("''").trim('"')
+                p.startsWith("filename=", ignoreCase = true) ->
+                    p.substring(9).trim('"')
+                else -> null
+            } ?: continue
+            val decoded = Parsers.decodeTitleValue(raw)
+                ?.removeSuffix(".yaml")?.removeSuffix(".yml")
+                ?.removeSuffix(".json")?.removeSuffix(".txt")?.trim()
+            if (!decoded.isNullOrEmpty()) return decoded
+        }
+        return null
+    }
+
+    private fun isPlaceholderName(name: String, url: String): Boolean {
+        val t = name.trim()
+        if (t.isEmpty() || t == "Новая подписка" || t == "Автоопределение..." || t.startsWith("Подписка #")) {
+            return true
+        }
+        val host = runCatching { URI(url.trim()).host }.getOrNull()
+        return host != null && t.equals(host, ignoreCase = true)
+    }
+
+    private fun fallbackHostName(url: String): String =
+        runCatching { URI(url.trim()).host }.getOrNull()?.ifEmpty { null } ?: "Подписка"
+}

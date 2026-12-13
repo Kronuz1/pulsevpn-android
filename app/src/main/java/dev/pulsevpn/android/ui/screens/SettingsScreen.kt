@@ -1,0 +1,553 @@
+package dev.pulsevpn.android.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Upload
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import dev.pulsevpn.android.model.AccentTheme
+import dev.pulsevpn.android.model.AppSettings
+import dev.pulsevpn.android.model.DnsMode
+import dev.pulsevpn.android.ui.components.GlassCard
+import dev.pulsevpn.android.ui.components.GlassToggle
+import dev.pulsevpn.android.ui.theme.LocalPulsePalette
+import dev.pulsevpn.android.ui.theme.accentSwatchColor
+
+@Composable
+fun SettingsScreen(
+    settings: AppSettings,
+    lastConfigJson: String,
+    onUpdateSettings: (reconnectIfActive: Boolean, (AppSettings) -> AppSettings) -> Unit,
+    onSelectAccent: (AccentTheme) -> Unit,
+    onToggleDarkTheme: () -> Unit,
+    onExportProfile: (includeSubs: Boolean) -> Unit,
+    onImportProfile: (includeSubs: Boolean) -> Unit
+) {
+    val p = LocalPulsePalette.current
+    var directDnsText by remember(settings.directDns) { mutableStateOf(settings.directDns) }
+    var remoteDnsText by remember(settings.remoteDns) { mutableStateOf(settings.remoteDns) }
+    var includeSubsInProfile by remember { mutableStateOf(true) }
+    var showConfigJson by remember { mutableStateOf(false) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Text("Настройки", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = p.textPrimary)
+        }
+
+        // 1. Внешний вид (Liquid Glass + 6 акцентов)
+        item {
+            GlassCard {
+                Text("Внешний вид", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = p.textPrimary)
+                Spacer(Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Тёмное стекло", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = p.textPrimary)
+                        Text(
+                            if (settings.darkTheme) "Тёмный монохромный Liquid Glass" else "Светлое матовое стекло",
+                            fontSize = 11.sp,
+                            color = p.textSecondary
+                        )
+                    }
+                    GlassToggle(checked = settings.darkTheme, onCheckedChange = { onToggleDarkTheme() })
+                }
+
+                Spacer(Modifier.height(14.dp))
+                Text("Акцентный цвет", fontSize = 12.sp, color = p.textSecondary)
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    for (acc in AccentTheme.entries) {
+                        val active = settings.accentColor == acc.id
+                        val swatch = accentSwatchColor(acc, p.isDark)
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (active) p.accentSoft else p.cardSubtle)
+                                .border(1.dp, if (active) p.accentBorder else p.border, RoundedCornerShape(14.dp))
+                                .clickable { onSelectAccent(acc) }
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(24.dp)
+                                    .clip(CircleShape)
+                                    .background(swatch)
+                                    .border(1.dp, p.border, CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (active) {
+                                    Icon(
+                                        Icons.Rounded.Check,
+                                        contentDescription = null,
+                                        tint = if (acc == AccentTheme.MONO && !p.isDark) Color.White else Color(0xFF09090B),
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                acc.label,
+                                fontSize = 10.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (active) p.textPrimary else p.textSecondary
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Автовыбор и экономия батареи
+        item {
+            GlassCard {
+                Text("Автовыбор и батарея", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = p.textPrimary)
+                Spacer(Modifier.height(10.dp))
+
+                StepperRow(
+                    title = "Размер пула Топ-N",
+                    subtitle = "Сколько лучших узлов держать наготове",
+                    valueText = "${settings.autoSelect.poolSize}",
+                    onMinus = {
+                        onUpdateSettings(false) { s ->
+                            s.copy(autoSelect = s.autoSelect.copy(poolSize = (s.autoSelect.poolSize - 5).coerceAtLeast(10)))
+                        }
+                    },
+                    onPlus = {
+                        onUpdateSettings(false) { s ->
+                            s.copy(autoSelect = s.autoSelect.copy(poolSize = (s.autoSelect.poolSize + 5).coerceAtMost(50)))
+                        }
+                    }
+                )
+
+                Spacer(Modifier.height(10.dp))
+                StepperRow(
+                    title = "Интервал проверки пула",
+                    subtitle = "Частота мониторинга качества узлов",
+                    valueText = "${settings.autoSelect.checkIntervalSecs} с",
+                    onMinus = {
+                        onUpdateSettings(false) { s ->
+                            s.copy(autoSelect = s.autoSelect.copy(checkIntervalSecs = (s.autoSelect.checkIntervalSecs - 10).coerceAtLeast(15)))
+                        }
+                    },
+                    onPlus = {
+                        onUpdateSettings(false) { s ->
+                            s.copy(autoSelect = s.autoSelect.copy(checkIntervalSecs = (s.autoSelect.checkIntervalSecs + 10).coerceAtMost(180)))
+                        }
+                    }
+                )
+
+                Spacer(Modifier.height(10.dp))
+                StepperRow(
+                    title = "Порог гистерезиса",
+                    subtitle = "Защита от частых прыжков между узлами",
+                    valueText = "${settings.autoSelect.hysteresisMs} ms",
+                    onMinus = {
+                        onUpdateSettings(false) { s ->
+                            s.copy(autoSelect = s.autoSelect.copy(hysteresisMs = (s.autoSelect.hysteresisMs - 20).coerceAtLeast(20)))
+                        }
+                    },
+                    onPlus = {
+                        onUpdateSettings(false) { s ->
+                            s.copy(autoSelect = s.autoSelect.copy(hysteresisMs = (s.autoSelect.hysteresisMs + 20).coerceAtMost(250)))
+                        }
+                    }
+                )
+
+                Spacer(Modifier.height(10.dp))
+                StepperRow(
+                    title = "Автообновление подписок",
+                    subtitle = "Фоновое обновление устаревших подписок",
+                    valueText = "${settings.subAutoUpdateHours} ч",
+                    onMinus = {
+                        onUpdateSettings(false) { s ->
+                            s.copy(subAutoUpdateHours = (s.subAutoUpdateHours - 2).coerceAtLeast(1))
+                        }
+                    },
+                    onPlus = {
+                        onUpdateSettings(false) { s ->
+                            s.copy(subAutoUpdateHours = (s.subAutoUpdateHours + 2).coerceAtMost(48))
+                        }
+                    }
+                )
+
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Пауза при выключенном экране", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = p.textPrimary)
+                        Text("Экономит заряд, не пингуя пул в кармане", fontSize = 11.sp, color = p.textSecondary)
+                    }
+                    GlassToggle(
+                        checked = settings.autoSelect.pauseOnScreenOff,
+                        onCheckedChange = { v ->
+                            onUpdateSettings(false) { it.copy(autoSelect = it.autoSelect.copy(pauseOnScreenOff = v)) }
+                        }
+                    )
+                }
+            }
+        }
+
+        // 3. DNS и защита
+        item {
+            GlassCard {
+                Text("DNS и защита", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = p.textPrimary)
+                Spacer(Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(CircleShape)
+                        .background(p.cardSubtle)
+                        .border(1.dp, p.border, CircleShape)
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    val modes = listOf(DnsMode.FAKEIP to "FakeIP", DnsMode.REALIP to "RealIP")
+                    for ((mode, label) in modes) {
+                        val active = settings.dnsMode == mode
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(CircleShape)
+                                .background(if (active) p.accent else Color.Transparent)
+                                .clickable {
+                                    onUpdateSettings(true) { it.copy(dnsMode = mode) }
+                                }
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                label,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (active) p.accentFg else p.textSecondary,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+                val fieldColors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = p.accent,
+                    unfocusedBorderColor = p.border,
+                    focusedTextColor = p.textPrimary,
+                    unfocusedTextColor = p.textPrimary,
+                    cursorColor = p.accent
+                )
+                OutlinedTextField(
+                    value = directDnsText,
+                    onValueChange = { directDnsText = it },
+                    label = { Text("Прямой DNS (для РФ)", fontSize = 11.sp, color = p.textSecondary) },
+                    singleLine = true,
+                    colors = fieldColors,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = remoteDnsText,
+                    onValueChange = { remoteDnsText = it },
+                    label = { Text("Удалённый DoH / DoT DNS (через VPN)", fontSize = 11.sp, color = p.textSecondary) },
+                    singleLine = true,
+                    colors = fieldColors,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (directDnsText.trim() != settings.directDns || remoteDnsText.trim() != settings.remoteDns) {
+                    Spacer(Modifier.height(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(CircleShape)
+                            .background(p.accent)
+                            .clickable {
+                                val d = directDnsText.trim().ifBlank { "77.88.8.8" }
+                                val r = remoteDnsText.trim().ifBlank { "https://1.1.1.1/dns-query" }
+                                onUpdateSettings(true) { it.copy(directDns = d, remoteDns = r) }
+                            }
+                            .padding(vertical = 9.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("Применить DNS", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.accentFg)
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Блокировка утечек IPv6", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = p.textPrimary)
+                        Text("Предпочитать IPv4, чтобы избежать утечек провайдера", fontSize = 11.sp, color = p.textSecondary)
+                    }
+                    GlassToggle(
+                        checked = settings.blockIpv6Leaks,
+                        onCheckedChange = { v -> onUpdateSettings(true) { it.copy(blockIpv6Leaks = v) } }
+                    )
+                }
+
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("AdBlock через DNS", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = p.textPrimary)
+                        Text("Режет рекламу и трекеры по базе geosite-ads", fontSize = 11.sp, color = p.textSecondary)
+                    }
+                    GlassToggle(
+                        checked = settings.adblockEnabled,
+                        onCheckedChange = { v -> onUpdateSettings(true) { it.copy(adblockEnabled = v) } }
+                    )
+                }
+            }
+        }
+
+        // 4. Экспорт / Импорт профиля (.json)
+        item {
+            GlassCard {
+                Text("Профиль (.json)", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = p.textPrimary)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Сохраните настройки, маршруты и подписки в файл для переноса или резервной копии.",
+                    fontSize = 11.sp,
+                    color = p.textSecondary
+                )
+                Spacer(Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "Включать список подписок",
+                        fontSize = 12.sp,
+                        color = p.textPrimary,
+                        modifier = Modifier.weight(1f).padding(end = 10.dp)
+                    )
+                    GlassToggle(checked = includeSubsInProfile, onCheckedChange = { includeSubsInProfile = it })
+                }
+
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(CircleShape)
+                            .background(p.cardSubtle)
+                            .border(1.dp, p.border, CircleShape)
+                            .clickable { onExportProfile(includeSubsInProfile) }
+                            .padding(vertical = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(Icons.Rounded.Upload, contentDescription = null, tint = p.textPrimary, modifier = Modifier.size(16.dp))
+                            Text("Экспорт", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = p.textPrimary)
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(CircleShape)
+                            .background(p.cardSubtle)
+                            .border(1.dp, p.border, CircleShape)
+                            .clickable { onImportProfile(includeSubsInProfile) }
+                            .padding(vertical = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(Icons.Rounded.Download, contentDescription = null, tint = p.textPrimary, modifier = Modifier.size(16.dp))
+                            Text("Импорт", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = p.textPrimary)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Ядро и отладка конфига
+        item {
+            GlassCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 10.dp)
+                    ) {
+                        Text("Ядро PulseVPN", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = p.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            "sing-box 1.14.9 · hev-socks5-tunnel 2.21.0",
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = p.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(p.cardSubtle)
+                            .border(1.dp, p.border, CircleShape)
+                            .clickable { showConfigJson = !showConfigJson }
+                            .padding(horizontal = 11.dp, vertical = 7.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Icon(Icons.Rounded.Code, contentDescription = null, tint = p.textPrimary, modifier = Modifier.size(14.dp))
+                            Text(
+                                if (showConfigJson) "Скрыть" else "Конфиг",
+                                fontSize = 11.sp,
+                                color = p.textPrimary,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+
+                if (showConfigJson) {
+                    Spacer(Modifier.height(10.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(p.cardSubtle)
+                            .border(1.dp, p.border, RoundedCornerShape(12.dp))
+                            .padding(10.dp)
+                    ) {
+                        Text(
+                            text = lastConfigJson.ifBlank { "Конфиг появится после первого подключения." },
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = p.textSecondary
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StepperRow(
+    title: String,
+    subtitle: String,
+    valueText: String,
+    onMinus: () -> Unit,
+    onPlus: () -> Unit
+) {
+    val p = LocalPulsePalette.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+            Text(title, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = p.textPrimary)
+            Text(subtitle, fontSize = 11.sp, color = p.textSecondary)
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(p.cardSubtle)
+                .border(1.dp, p.border, CircleShape)
+                .padding(horizontal = 4.dp, vertical = 3.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(26.dp)
+                    .clip(CircleShape)
+                    .clickable { onMinus() },
+                contentAlignment = Alignment.Center
+            ) {
+                Text("−", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = p.textPrimary)
+            }
+            Text(
+                valueText,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                color = p.textPrimary
+            )
+            Box(
+                modifier = Modifier
+                    .size(26.dp)
+                    .clip(CircleShape)
+                    .clickable { onPlus() },
+                contentAlignment = Alignment.Center
+            ) {
+                Text("+", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = p.textPrimary)
+            }
+        }
+    }
+}

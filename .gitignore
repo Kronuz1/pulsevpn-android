@@ -1,0 +1,27 @@
+# Gradle & Android build artifacts
+.gradle/
+build/
+app/build/
+release/
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Local machine paths & signing keys
+local.properties
+*.jks
+*.keystore
+
+# IDE files
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Downloaded native cores (fetched via scripts/download-cores.ps1 or .sh)
+app/src/main/jniLibs/arm64-v8a/libsingbox.so
+app/libs/hev-socks5-tunnel.aar

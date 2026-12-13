@@ -1,0 +1,384 @@
+package dev.pulsevpn.android.engine
+
+import dev.pulsevpn.android.data.RoutingPresets
+import dev.pulsevpn.android.model.AppSettings
+import dev.pulsevpn.android.model.DnsMode
+import dev.pulsevpn.android.model.ProxyNode
+import dev.pulsevpn.android.model.RoutingMode
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.net.InetAddress
+import java.net.URI
+
+object SingBoxConfigGen {
+    const val PROXY_GROUP_TAG = "PROXY"
+
+    fun generateMainConfig(
+        settings: AppSettings,
+        poolNodes: List<ProxyNode>,
+        activeNodeId: String,
+        rulesetsDir: File,
+        runtimeDir: File
+    ): String {
+        val outbounds = JSONArray()
+        val poolTags = poolNodes.map { it.id }
+        val defaultTag = if (activeNodeId in poolTags) activeNodeId else poolTags.firstOrNull() ?: "direct"
+
+        if (poolTags.isNotEmpty()) {
+            outbounds.put(
+                JSONObject()
+                    .put("type", "selector")
+                    .put("tag", PROXY_GROUP_TAG)
+                    .put("outbounds", JSONArray(poolTags))
+                    .put("default", defaultTag)
+                    .put("interrupt_exist_connections", false)
+            )
+        } else {
+            outbounds.put(
+                JSONObject()
+                    .put("type", "selector")
+                    .put("tag", PROXY_GROUP_TAG)
+                    .put("outbounds", JSONArray(listOf("direct")))
+                    .put("default", "direct")
+            )
+        }
+
+        for (node in poolNodes) {
+            runCatching {
+                val ob = JSONObject(node.singboxOutboundJson)
+                ob.put("tag", node.id)
+                outbounds.put(ob)
+            }
+        }
+        outbounds.put(JSONObject().put("type", "direct").put("tag", "direct"))
+
+        // Local .srs rule-sets
+        val ruleSetDefs = JSONArray()
+        val directRuleSets = mutableListOf<String>()
+        if (settings.splitRoutingEnabled && settings.routingMode == RoutingMode.RULE && settings.routing.bypassRu) {
+            for (tag in listOf(RuleSetManager.GEOSITE_RU_TAG, RuleSetManager.GEOIP_RU_TAG)) {
+                val f = RuleSetManager.fileFor(rulesetsDir, tag)
+                if (f.exists() && f.length() > 0) {
+                    ruleSetDefs.put(
+                        JSONObject()
+                            .put("tag", tag)
+                            .put("type", "local")
+                            .put("format", "binary")
+                            .put("path", f.absolutePath)
+                    )
+                    directRuleSets.add(tag)
+                }
+            }
+        }
+
+        val adblockActive = settings.adblockEnabled &&
+            RuleSetManager.fileFor(rulesetsDir, RuleSetManager.ADBLOCK_TAG).let { it.exists() && it.length() > 0 }
+        if (adblockActive) {
+            ruleSetDefs.put(
+                JSONObject()
+                    .put("tag", RuleSetManager.ADBLOCK_TAG)
+                    .put("type", "local")
+                    .put("format", "binary")
+                    .put("path", RuleSetManager.fileFor(rulesetsDir, RuleSetManager.ADBLOCK_TAG).absolutePath)
+            )
+        }
+
+        // Merge user + preset domains & CIDRs
+        val directDomains = LinkedHashSet<String>()
+        val proxyDomains = LinkedHashSet<String>()
+        val directCidrs = LinkedHashSet<String>()
+        val proxyCidrs = LinkedHashSet<String>()
+
+        settings.routing.directDomains.map { it.trim() }.filter { it.isNotEmpty() }.forEach { directDomains.add(it) }
+        settings.routing.proxyDomains.map { it.trim() }.filter { it.isNotEmpty() }.forEach { proxyDomains.add(it) }
+
+        for (preset in RoutingPresets.all) {
+            when (settings.routing.presets[preset.id]) {
+                "direct" -> {
+                    directDomains.addAll(preset.domains)
+                    directCidrs.addAll(preset.ipCidrs)
+                }
+                "proxy" -> {
+                    proxyDomains.addAll(preset.domains)
+                    proxyCidrs.addAll(preset.ipCidrs)
+                }
+            }
+        }
+
+        // DNS (sing-box 1.14 typed DNS servers)
+        val dnsServers = JSONArray()
+            .put(buildDnsServer("dns_direct", settings.directDns, null))
+            .put(buildDnsServer("dns_remote", settings.remoteDns, PROXY_GROUP_TAG))
+
+        val useFakeIp = settings.dnsMode == DnsMode.FAKEIP && settings.routingMode != RoutingMode.DIRECT
+        if (useFakeIp) {
+            dnsServers.put(
+                JSONObject()
+                    .put("tag", "dns_fakeip")
+                    .put("type", "fakeip")
+                    .put("inet4_range", "198.18.0.0/15")
+            )
+        }
+
+        val dnsRules = JSONArray()
+        dnsRules.put(
+            JSONObject()
+                .put("domain_suffix", JSONArray(listOf(".local", ".lan", ".home", ".arpa", ".internal")))
+                .put("server", "dns_direct")
+        )
+        if (settings.blockIpv6Leaks) {
+            dnsRules.put(
+                JSONObject()
+                    .put("query_type", JSONArray(listOf("AAAA")))
+                    .put("action", "reject")
+            )
+        }
+        if (adblockActive) {
+            dnsRules.put(
+                JSONObject()
+                    .put("rule_set", JSONArray(listOf(RuleSetManager.ADBLOCK_TAG)))
+                    .put("action", "reject")
+            )
+        }
+        if (settings.routingMode != RoutingMode.DIRECT) {
+            if (proxyDomains.isNotEmpty()) {
+                dnsRules.put(
+                    JSONObject()
+                        .put("domain_suffix", JSONArray(proxyDomains.toList()))
+                        .put("server", if (useFakeIp) "dns_fakeip" else "dns_remote")
+                )
+            }
+            if (directDomains.isNotEmpty()) {
+                dnsRules.put(
+                    JSONObject()
+                        .put("domain_suffix", JSONArray(directDomains.toList()))
+                        .put("server", "dns_direct")
+                )
+            }
+        }
+        if (settings.routingMode == RoutingMode.RULE && settings.splitRoutingEnabled && settings.routing.bypassRu) {
+            dnsRules.put(
+                JSONObject()
+                    .put("domain_suffix", JSONArray(listOf(".ru", ".rf", ".su", ".xn--p1ai")))
+                    .put("server", "dns_direct")
+            )
+            if (RuleSetManager.GEOSITE_RU_TAG in directRuleSets) {
+                dnsRules.put(
+                    JSONObject()
+                        .put("rule_set", JSONArray(listOf(RuleSetManager.GEOSITE_RU_TAG)))
+                        .put("server", "dns_direct")
+                )
+            }
+        }
+        if (useFakeIp) {
+            dnsRules.put(
+                JSONObject()
+                    .put("query_type", JSONArray(listOf("A")))
+                    .put("server", "dns_fakeip")
+            )
+        }
+
+        val dnsConfig = JSONObject()
+            .put("servers", dnsServers)
+            .put("rules", dnsRules)
+            .put("final", if (settings.routingMode == RoutingMode.DIRECT) "dns_direct" else "dns_remote")
+            .put("strategy", if (settings.blockIpv6Leaks) "ipv4_only" else "prefer_ipv4")
+
+        // Inbounds: mixed (SOCKS5 + HTTP) consumed by hev-socks5-tunnel on 127.0.0.1:mixedPort
+        val inbounds = JSONArray().put(
+            JSONObject()
+                .put("type", "mixed")
+                .put("tag", "mixed-in")
+                .put("listen", "127.0.0.1")
+                .put("listen_port", settings.mixedPort)
+        )
+
+        // Route rules
+        val routeRules = JSONArray()
+            .put(JSONObject().put("action", "sniff"))
+            .put(JSONObject().put("protocol", "dns").put("action", "hijack-dns"))
+            .put(
+                JSONObject()
+                    .put("ip_cidr", JSONArray(listOf("172.19.0.2/32", "fdfe:dcba:9876::2/128")))
+                    .put("port", 53)
+                    .put("action", "hijack-dns")
+            )
+            .put(JSONObject().put("ip_is_private", true).put("outbound", "direct"))
+
+        if (settings.blockIpv6Leaks) {
+            routeRules.put(JSONObject().put("ip_cidr", JSONArray(listOf("::/0"))).put("action", "reject"))
+        }
+        if (adblockActive) {
+            routeRules.put(
+                JSONObject()
+                    .put("rule_set", JSONArray(listOf(RuleSetManager.ADBLOCK_TAG)))
+                    .put("action", "reject")
+            )
+        }
+        if (settings.routingMode != RoutingMode.DIRECT) {
+            if (proxyDomains.isNotEmpty()) {
+                routeRules.put(JSONObject().put("domain_suffix", JSONArray(proxyDomains.toList())).put("outbound", PROXY_GROUP_TAG))
+            }
+            if (proxyCidrs.isNotEmpty()) {
+                routeRules.put(JSONObject().put("ip_cidr", JSONArray(proxyCidrs.toList())).put("outbound", PROXY_GROUP_TAG))
+            }
+            if (directDomains.isNotEmpty()) {
+                routeRules.put(JSONObject().put("domain_suffix", JSONArray(directDomains.toList())).put("outbound", "direct"))
+            }
+            if (directCidrs.isNotEmpty()) {
+                routeRules.put(JSONObject().put("ip_cidr", JSONArray(directCidrs.toList())).put("outbound", "direct"))
+            }
+        }
+        if (settings.routingMode == RoutingMode.RULE && settings.splitRoutingEnabled && settings.routing.bypassRu) {
+            routeRules.put(
+                JSONObject()
+                    .put("domain_suffix", JSONArray(listOf(".ru", ".rf", ".su", ".xn--p1ai")))
+                    .put("outbound", "direct")
+            )
+            if (directRuleSets.isNotEmpty()) {
+                routeRules.put(
+                    JSONObject()
+                        .put("rule_set", JSONArray(directRuleSets))
+                        .put("outbound", "direct")
+                )
+            }
+        }
+
+        val routeObj = JSONObject()
+            .put("rules", routeRules)
+            .put("final", if (settings.routingMode == RoutingMode.DIRECT) "direct" else PROXY_GROUP_TAG)
+            .put("default_domain_resolver", "dns_direct")
+        if (ruleSetDefs.length() > 0) {
+            routeObj.put("rule_set", ruleSetDefs)
+        }
+
+        val root = JSONObject()
+            .put("log", JSONObject().put("level", "info").put("timestamp", true))
+            .put("dns", dnsConfig)
+            .put("inbounds", inbounds)
+            .put("outbounds", outbounds)
+            .put("route", routeObj)
+            .put(
+                "experimental",
+                JSONObject()
+                    .put(
+                        "clash_api",
+                        JSONObject()
+                            .put("external_controller", "127.0.0.1:${settings.clashApiPort}")
+                            .put("secret", settings.clashApiSecret)
+                    )
+                    .put(
+                        "cache_file",
+                        JSONObject()
+                            .put("enabled", true)
+                            .put("path", File(runtimeDir, "cache.db").absolutePath)
+                            .put("store_fakeip", useFakeIp)
+                    )
+            )
+
+        return root.toString(2)
+    }
+
+    fun generateScannerConfig(nodes: List<ProxyNode>, clashPort: Int, secret: String): String {
+        val outbounds = JSONArray()
+        for (node in nodes) {
+            runCatching {
+                val ob = JSONObject(node.singboxOutboundJson)
+                ob.put("tag", node.id)
+                outbounds.put(ob)
+            }
+        }
+        outbounds.put(JSONObject().put("type", "direct").put("tag", "direct"))
+
+        return JSONObject()
+            .put("log", JSONObject().put("level", "error"))
+            .put(
+                "dns",
+                JSONObject()
+                    .put(
+                        "servers",
+                        JSONArray().put(
+                            JSONObject().put("tag", "dns_local").put("type", "udp").put("server", "77.88.8.8")
+                        )
+                    )
+                    .put("final", "dns_local")
+                    .put("strategy", "ipv4_only")
+            )
+            .put("inbounds", JSONArray())
+            .put("outbounds", outbounds)
+            .put(
+                "route",
+                JSONObject()
+                    .put("final", "direct")
+                    .put("default_domain_resolver", "dns_local")
+            )
+            .put(
+                "experimental",
+                JSONObject().put(
+                    "clash_api",
+                    JSONObject()
+                        .put("external_controller", "127.0.0.1:$clashPort")
+                        .put("secret", secret)
+                )
+            )
+            .toString()
+    }
+
+    fun generateHevTunnelConfig(socksPort: Int): String = """
+        tunnel:
+          mtu: 8500
+          ipv4: 172.19.0.1
+          ipv6: 'fdfe:dcba:9876::1'
+        socks5:
+          port: $socksPort
+          address: 127.0.0.1
+          udp: 'udp'
+        misc:
+          task-stack-size: 81920
+          connect-timeout: 5000
+          read-write-timeout: 60000
+          log-level: warn
+    """.trimIndent()
+
+    private fun buildDnsServer(tag: String, spec: String, detour: String?): JSONObject {
+        val trimmed = spec.trim()
+        val obj = JSONObject().put("tag", tag)
+        if (trimmed.isEmpty() || trimmed.equals("local", ignoreCase = true)) {
+            return obj.put("type", "udp").put("server", "77.88.8.8")
+        }
+        if (trimmed.contains("://")) {
+            val uri = runCatching { URI(trimmed) }.getOrNull()
+            val host = uri?.host ?: "1.1.1.1"
+            val isIp = runCatching {
+                host.matches(Regex("^\\d+\\.\\d+\\.\\d+\\.\\d+$")) || host.contains(':')
+            }.getOrDefault(false)
+            when (uri?.scheme?.lowercase()) {
+                "https" -> {
+                    obj.put("type", "https").put("server", host)
+                    if ((uri.port) > 0) obj.put("server_port", uri.port)
+                    if (!uri.path.isNullOrEmpty() && uri.path != "/") obj.put("path", uri.path)
+                }
+                "tls" -> {
+                    obj.put("type", "tls").put("server", host)
+                    if (uri.port > 0) obj.put("server_port", uri.port)
+                }
+                "tcp" -> {
+                    obj.put("type", "tcp").put("server", host)
+                    if (uri.port > 0) obj.put("server_port", uri.port)
+                }
+                else -> {
+                    obj.put("type", "udp").put("server", host)
+                    if ((uri?.port ?: -1) > 0) obj.put("server_port", uri!!.port)
+                }
+            }
+            if (!isIp && tag != "dns_direct") {
+                obj.put("domain_resolver", "dns_direct")
+            }
+        } else {
+            obj.put("type", "udp").put("server", trimmed)
+        }
+        if (detour != null) obj.put("detour", detour)
+        return obj
+    }
+}

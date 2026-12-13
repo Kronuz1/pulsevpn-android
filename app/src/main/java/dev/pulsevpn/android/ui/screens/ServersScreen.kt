@@ -1,0 +1,466 @@
+package dev.pulsevpn.android.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.PlaylistAdd
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.StarBorder
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import dev.pulsevpn.android.model.Protocol
+import dev.pulsevpn.android.model.ProxyNode
+import dev.pulsevpn.android.model.ScanProgress
+import dev.pulsevpn.android.model.Subscription
+import dev.pulsevpn.android.ui.components.CountryBadge
+import dev.pulsevpn.android.ui.components.GlassCard
+import dev.pulsevpn.android.ui.components.GlassToggle
+import dev.pulsevpn.android.ui.components.ProtocolChip
+import dev.pulsevpn.android.ui.theme.LocalPulsePalette
+import dev.pulsevpn.android.ui.theme.formatBytes
+import dev.pulsevpn.android.ui.theme.latencyColor
+
+@Composable
+fun ServersScreen(
+    subscriptions: List<Subscription>,
+    nodes: List<ProxyNode>,
+    activeNodeId: String?,
+    scanProgress: ScanProgress,
+    busyAction: String?,
+    onAddSubscription: (String, String) -> Unit,
+    onAddBulk: (List<String>) -> Unit,
+    onToggleSubscription: (String, Boolean) -> Unit,
+    onDeleteSubscription: (String) -> Unit,
+    onRefreshSubscriptions: (Set<String>?) -> Unit,
+    onScanAll: () -> Unit,
+    onSelectNode: (String) -> Unit,
+    onTogglePin: (ProxyNode) -> Unit,
+    onToggleExclude: (ProxyNode) -> Unit
+) {
+    val p = LocalPulsePalette.current
+    var subName by remember { mutableStateOf("") }
+    var subUrl by remember { mutableStateOf("") }
+    var bulkOpen by remember { mutableStateOf(false) }
+    var bulkText by remember { mutableStateOf("") }
+
+    var searchQuery by remember { mutableStateOf("") }
+    var protoFilter by remember { mutableStateOf<Protocol?>(null) }
+    var onlyAlive by remember { mutableStateOf(false) }
+
+    val filtered = remember(nodes, searchQuery, protoFilter, onlyAlive) {
+        val q = searchQuery.trim().lowercase()
+        nodes.filter { n ->
+            if (protoFilter != null && n.protocol != protoFilter) return@filter false
+            if (onlyAlive && !n.alive) return@filter false
+            if (q.isNotEmpty()) {
+                return@filter n.name.lowercase().contains(q) ||
+                    n.server.lowercase().contains(q) ||
+                    n.subscriptionName.lowercase().contains(q) ||
+                    (n.countryCode?.lowercase()?.contains(q) == true)
+            }
+            true
+        }
+    }
+
+    val tfColors = OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = p.accentBorder,
+        unfocusedBorderColor = p.border,
+        focusedTextColor = p.textPrimary,
+        unfocusedTextColor = p.textPrimary,
+        focusedContainerColor = p.cardSubtle,
+        unfocusedContainerColor = p.cardSubtle,
+        cursorColor = p.accent
+    )
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 10.dp)
+                ) {
+                    Text(
+                        "Серверы и подписки",
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = p.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        "${subscriptions.size} подп. · ${nodes.count { it.alive }} живых / ${nodes.size}",
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = p.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(p.cardBg)
+                            .border(1.dp, p.border, CircleShape)
+                            .clickable(enabled = busyAction != "subs") { onRefreshSubscriptions(null) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = "Обновить все", tint = p.textPrimary, modifier = Modifier.size(18.dp))
+                    }
+                    Box(
+                        modifier = Modifier
+                            .height(38.dp)
+                            .clip(CircleShape)
+                            .background(p.accent)
+                            .clickable(enabled = !scanProgress.running) { onScanAll() }
+                            .padding(horizontal = 13.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Icon(Icons.Rounded.Bolt, contentDescription = null, tint = p.accentFg, modifier = Modifier.size(15.dp))
+                            Text(
+                                if (scanProgress.running) "${scanProgress.tested}/${scanProgress.total}" else "Скан",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = p.accentFg,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Add Subscription Card
+        item {
+            GlassCard(padding = 14.dp) {
+                OutlinedTextField(
+                    value = subUrl,
+                    onValueChange = { subUrl = it },
+                    placeholder = { Text("URL подписки или vless:// / hy2://", fontSize = 12.sp, color = p.textSecondary) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = tfColors,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = subName,
+                        onValueChange = { subName = it },
+                        placeholder = {
+                            Text(
+                                "Имя (пусто = авто)",
+                                fontSize = 12.sp,
+                                color = p.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = tfColors,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .height(50.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(p.accent)
+                            .clickable(enabled = subUrl.isNotBlank() && busyAction != "subs") {
+                                onAddSubscription(subName, subUrl)
+                                subName = ""
+                                subUrl = ""
+                            }
+                            .padding(horizontal = 14.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = "Добавить", tint = p.accentFg)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .height(50.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(if (bulkOpen) p.accentSoft else p.cardSubtle)
+                            .border(1.dp, if (bulkOpen) p.accentBorder else p.border, RoundedCornerShape(14.dp))
+                            .clickable { bulkOpen = !bulkOpen }
+                            .padding(horizontal = 12.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Rounded.PlaylistAdd, contentDescription = "Списком", tint = if (bulkOpen) p.accentText else p.textPrimary)
+                    }
+                }
+
+                if (bulkOpen) {
+                    Spacer(Modifier.height(10.dp))
+                    Text("Вставьте 15–20 ссылок (по одной на строку) — дубли пропустятся, названия определятся сами:", fontSize = 11.sp, color = p.textSecondary)
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = bulkText,
+                        onValueChange = { bulkText = it },
+                        minLines = 4,
+                        maxLines = 6,
+                        placeholder = { Text("https://sub1...\nhttps://sub2...", fontSize = 11.sp, color = p.textSecondary) },
+                        shape = RoundedCornerShape(14.dp),
+                        colors = tfColors,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(CircleShape)
+                            .background(p.accent)
+                            .clickable(enabled = bulkText.isNotBlank() && busyAction != "subs") {
+                                val urls = bulkText.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                                onAddBulk(urls)
+                                bulkText = ""
+                                bulkOpen = false
+                            }
+                            .padding(vertical = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("Добавить списком", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.accentFg)
+                    }
+                }
+            }
+        }
+
+        // Subscriptions List
+        items(subscriptions, key = { "sub_${it.id}" }) { sub ->
+            GlassCard(padding = 14.dp) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(sub.name, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = p.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            "${sub.aliveCount} живых / ${sub.nodeCount} узлов",
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = p.textSecondary
+                        )
+                    }
+                    GlassToggle(checked = sub.enabled, onCheckedChange = { onToggleSubscription(sub.id, it) })
+                }
+
+                val used = if (sub.uploadBytes != null && sub.downloadBytes != null) sub.uploadBytes + sub.downloadBytes else null
+                if (used != null && sub.totalBytes != null && sub.totalBytes > 0) {
+                    Spacer(Modifier.height(4.dp))
+                    Text("Трафик: ${formatBytes(used)} / ${formatBytes(sub.totalBytes)}", fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = p.textSecondary)
+                } else if (sub.totalBytes == 0L) {
+                    Spacer(Modifier.height(4.dp))
+                    Text("Трафик: безлимит", fontSize = 11.sp, color = p.textSecondary)
+                }
+
+                if (sub.lastError != null) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(sub.lastError, fontSize = 11.sp, color = p.danger, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        modifier = Modifier.clickable { onRefreshSubscriptions(setOf(sub.id)) },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, tint = p.accentText, modifier = Modifier.size(14.dp))
+                        Text("Обновить", fontSize = 11.sp, color = p.accentText)
+                    }
+                    Row(
+                        modifier = Modifier.clickable { onDeleteSubscription(sub.id) },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = p.textSecondary, modifier = Modifier.size(14.dp))
+                        Text("Удалить", fontSize = 11.sp, color = p.textSecondary)
+                    }
+                }
+            }
+        }
+
+        // Node Search & Filters
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = p.textSecondary, modifier = Modifier.size(18.dp)) },
+                    placeholder = { Text("Поиск среди ${nodes.size} узлов...", fontSize = 12.sp, color = p.textSecondary) },
+                    singleLine = true,
+                    shape = CircleShape,
+                    colors = tfColors,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    FilterPill("Все", protoFilter == null) { protoFilter = null }
+                    for (pr in Protocol.entries) {
+                        FilterPill(pr.label, protoFilter == pr) { protoFilter = if (protoFilter == pr) null else pr }
+                    }
+                    FilterPill("Только живые", onlyAlive) { onlyAlive = !onlyAlive }
+                }
+            }
+        }
+
+        // Nodes List (capped cleanly at 200 visible rows for 120Hz scroll)
+        items(filtered.take(200), key = { "node_${it.id}" }) { node ->
+            val isActive = node.id == activeNodeId
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(if (isActive) p.accentSoft else p.cardBg)
+                    .border(1.dp, if (isActive) p.accentBorder else p.border, RoundedCornerShape(16.dp))
+                    .clickable { onSelectNode(node.id) }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CountryBadge(node.countryCode, size = 30.dp)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                node.name,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (node.excluded) p.textSecondary else p.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            ProtocolChip(node.protocol)
+                        }
+                        Text(
+                            "${node.subscriptionName} · ${node.server}:${node.port}",
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = p.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = if (node.alive && node.latencyMs != null) "${node.latencyMs}ms" else if (node.lastTested != null) "Off" else "—",
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (node.alive) latencyColor(node.latencyMs, p) else p.textSecondary
+                    )
+                    Icon(
+                        imageVector = if (node.pinned) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                        contentDescription = "Закрепить",
+                        tint = if (node.pinned) p.accentText else p.textSecondary,
+                        modifier = Modifier
+                            .size(20.dp)
+                            .clickable { onTogglePin(node) }
+                    )
+                    Icon(
+                        imageVector = Icons.Rounded.Block,
+                        contentDescription = "Исключить",
+                        tint = if (node.excluded) p.danger else p.textSecondary.copy(alpha = 0.7f),
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clickable { onToggleExclude(node) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FilterPill(label: String, selected: Boolean, onClick: () -> Unit) {
+    val p = LocalPulsePalette.current
+    Box(
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(if (selected) p.accent else p.cardBg)
+            .border(1.dp, if (selected) Color.Transparent else p.border, CircleShape)
+            .clickable { onClick() }
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+    ) {
+        Text(
+            label,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            color = if (selected) p.accentFg else p.textSecondary
+        )
+    }
+}

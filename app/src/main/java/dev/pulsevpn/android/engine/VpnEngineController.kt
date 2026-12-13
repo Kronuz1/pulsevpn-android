@@ -1,0 +1,477 @@
+package dev.pulsevpn.android.engine
+
+import android.content.Context
+import android.content.Intent
+import android.net.VpnService
+import android.os.Build
+import dev.pulsevpn.android.data.PulseDb
+import dev.pulsevpn.android.data.RoutingPresets
+import dev.pulsevpn.android.data.SubscriptionFetcher
+import dev.pulsevpn.android.model.AndroidProfileBundle
+import dev.pulsevpn.android.model.AppSettings
+import dev.pulsevpn.android.model.ConnectionState
+import dev.pulsevpn.android.model.EngineStatus
+import dev.pulsevpn.android.model.ExportedSub
+import dev.pulsevpn.android.model.LiveConnection
+import dev.pulsevpn.android.model.LogEntry
+import dev.pulsevpn.android.model.MultiIpCheckResult
+import dev.pulsevpn.android.model.ProxyNode
+import dev.pulsevpn.android.service.PulseTileService
+import dev.pulsevpn.android.service.PulseVpnService
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.util.ArrayDeque
+
+class VpnEngineController(
+    private val context: Context,
+    val db: PulseDb,
+    val fetcher: SubscriptionFetcher
+) {
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    val singboxBin: File = File(context.applicationInfo.nativeLibraryDir, "libsingbox.so")
+    val runtimeDir: File = File(context.filesDir, "runtime").apply { mkdirs() }
+    val rulesetsDir: File = File(context.filesDir, "rulesets").apply { mkdirs() }
+
+    private val logsBuffer = ArrayDeque<LogEntry>(400)
+    private val _logs = MutableStateFlow<List<LogEntry>>(emptyList())
+    val logs: StateFlow<List<LogEntry>> = _logs
+
+    private val _status = MutableStateFlow(EngineStatus())
+    val status: StateFlow<EngineStatus> = _status
+
+    private val _multiIpCheck = MutableStateFlow<MultiIpCheckResult?>(null)
+    val multiIpCheck: StateFlow<MultiIpCheckResult?> = _multiIpCheck
+
+    private val _lastConfigJson = MutableStateFlow("")
+    val lastConfigJson: StateFlow<String> = _lastConfigJson
+
+    val selector = AutoSelector(db, singboxBin, runtimeDir) { level, src, msg ->
+        pushLog(level, src, msg)
+    }
+
+    @Volatile var activePoolIds: List<String> = emptyList()
+    @Volatile var clashApi: ClashApiClient? = null
+    @Volatile var isScreenOn: Boolean = true
+
+    private var monitorJob: Job? = null
+    private var ipCheckJob: Job? = null
+    private val jsonCodec = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
+
+    fun pushLog(level: String, source: String, message: String) {
+        val trimmed = message.trim()
+        if (trimmed.isEmpty()) return
+        synchronized(logsBuffer) {
+            if (logsBuffer.size >= 350) logsBuffer.removeFirst()
+            logsBuffer.addLast(LogEntry(System.currentTimeMillis() / 1000, level, source, trimmed))
+            _logs.value = logsBuffer.toList().reversed()
+        }
+    }
+
+    fun clearLogs() {
+        synchronized(logsBuffer) {
+            logsBuffer.clear()
+            _logs.value = emptyList()
+        }
+    }
+
+    fun isConnected(): Boolean =
+        _status.value.state == ConnectionState.CONNECTED || _status.value.state == ConnectionState.RECONNECTING
+
+    fun warmUpOnStart() {
+        scope.launch {
+            delay(1500)
+            val settings = db.loadSettings()
+            if (!settings.autoSelectEnabled || isConnected()) return@launch
+            val nodes = db.listNodes(onlyEnabledSubs = true)
+            if (nodes.isEmpty()) return@launch
+            val now = System.currentTimeMillis() / 1000
+            val freshAlive = nodes.count { it.alive && !it.excluded && (it.lastTested != null && now - it.lastTested < 30 * 60) }
+            if (freshAlive < 5) {
+                pushLog("info", "selector", "Фоновый прогрев пула при запуске...")
+                selector.scanAllNodes(settings)
+            }
+        }
+    }
+
+    /**
+     * Full Zero-Touch Autopilot Connect:
+     * 1. Checks Android VPN consent.
+     * 2. Refreshes stale/empty subscriptions.
+     * 3. Downloads missing .srs rulesets (RU bypass / AdBlock).
+     * 4. Auto-scans all nodes if < 5 fresh alive nodes.
+     * 5. Generates sing-box 1.14 config + hev-socks5-tunnel YAML & launches PulseVpnService.
+     */
+    suspend fun connectAutopilot(requestedNodeId: String? = null): Result<Unit> = withContext(Dispatchers.IO) {
+        if (VpnService.prepare(context) != null) {
+            return@withContext Result.failure(IllegalStateException("NEED_VPN_PERMISSION"))
+        }
+        if (!singboxBin.exists()) {
+            val msg = "Ядро libsingbox.so не найдено в APK"
+            setError(msg)
+            return@withContext Result.failure(IllegalStateException(msg))
+        }
+
+        var settings = db.loadSettings()
+        if (requestedNodeId != null) {
+            settings = settings.copy(selectedNodeId = requestedNodeId)
+            db.saveSettings(settings)
+        }
+
+        _status.value = _status.value.copy(state = ConnectionState.SCANNING, lastError = null)
+
+        // 1. Auto-refresh stale or empty subscriptions
+        if (settings.subAutoUpdateHours > 0) {
+            val now = System.currentTimeMillis() / 1000
+            val staleSec = settings.subAutoUpdateHours * 3600L
+            val staleIds = db.listSubscriptions()
+                .filter { it.enabled && it.autoUpdate && (it.nodeCount == 0 || it.lastUpdated == null || now - it.lastUpdated >= staleSec) }
+                .map { it.id }
+                .toSet()
+            if (staleIds.isNotEmpty()) {
+                pushLog("info", "subs", "Автопилот: обновление ${staleIds.size} подписок...")
+                fetcher.refreshSubscriptions(staleIds)
+            }
+        }
+
+        // 2. Download missing .srs rule-sets
+        if (settings.splitRoutingEnabled || settings.adblockEnabled) {
+            RuleSetManager.downloadMissing(
+                rulesetsDir,
+                includeRu = settings.splitRoutingEnabled && settings.routing.bypassRu,
+                includeAdblock = settings.adblockEnabled
+            )
+        }
+
+        var pool = selector.buildActivePool(settings)
+        if (pool.isEmpty()) {
+            _status.value = _status.value.copy(state = ConnectionState.DISCONNECTED)
+            return@withContext Result.failure(IllegalStateException("Нет доступных узлов. Добавьте подписки во вкладке «Серверы»."))
+        }
+
+        // 3. Auto-scan if fewer than 5 fresh alive nodes
+        val now = System.currentTimeMillis() / 1000
+        val freshAlive = pool.count { it.alive && it.lastTested != null && now - it.lastTested < 45 * 60 }
+        if (settings.autoSelectEnabled && requestedNodeId == null && freshAlive < 5 && !isConnected()) {
+            pushLog("info", "selector", "Автопилот: свежих живых узлов мало ($freshAlive), сканируем все подписки...")
+            selector.scanAllNodes(settings)
+            pool = selector.buildActivePool(settings)
+        }
+
+        val activeNode = if (requestedNodeId != null) {
+            pool.firstOrNull { it.id == requestedNodeId } ?: db.getNode(requestedNodeId) ?: pool.first()
+        } else {
+            pool.first()
+        }
+        val finalPool = if (pool.any { it.id == activeNode.id }) pool else listOf(activeNode) + pool
+
+        _status.value = _status.value.copy(
+            state = ConnectionState.CONNECTING,
+            activeNode = activeNode,
+            backupNodes = finalPool.filter { it.id != activeNode.id }.take(3),
+            poolCount = finalPool.size
+        )
+
+        val configJson = SingBoxConfigGen.generateMainConfig(
+            settings = settings,
+            poolNodes = finalPool,
+            activeNodeId = activeNode.id,
+            rulesetsDir = rulesetsDir,
+            runtimeDir = runtimeDir
+        )
+        _lastConfigJson.value = configJson
+        File(runtimeDir, "config.json").writeText(configJson)
+        File(runtimeDir, "tproxy.yml").writeText(SingBoxConfigGen.generateHevTunnelConfig(settings.mixedPort))
+
+        activePoolIds = finalPool.map { it.id }
+        clashApi = ClashApiClient(settings.clashApiPort, settings.clashApiSecret)
+
+        // Compute Android per-app split tunneling lists
+        val excludedPkgs = LinkedHashSet<String>()
+        if (settings.routing.appSplitEnabled && settings.routing.appTunnelMode == dev.pulsevpn.android.model.AppTunnelMode.BYPASS_SELECTED) {
+            excludedPkgs.addAll(settings.routing.excludedPackages)
+            for (preset in RoutingPresets.all) {
+                if (settings.routing.presets[preset.id] == "direct") {
+                    excludedPkgs.addAll(preset.packages)
+                }
+            }
+        }
+        val allowedPkgs = LinkedHashSet<String>()
+        if (settings.routing.appSplitEnabled && settings.routing.appTunnelMode == dev.pulsevpn.android.model.AppTunnelMode.ONLY_SELECTED) {
+            allowedPkgs.addAll(settings.routing.allowedPackages)
+            for (preset in RoutingPresets.all) {
+                if (settings.routing.presets[preset.id] == "proxy") {
+                    allowedPkgs.addAll(preset.packages)
+                }
+            }
+        }
+
+        val intent = Intent(context, PulseVpnService::class.java).apply {
+            action = PulseVpnService.ACTION_START
+            putExtra(PulseVpnService.EXTRA_APP_SPLIT_ENABLED, settings.routing.appSplitEnabled)
+            putExtra(PulseVpnService.EXTRA_APP_TUNNEL_MODE, settings.routing.appTunnelMode.name)
+            putStringArrayListExtra(PulseVpnService.EXTRA_EXCLUDED_PKGS, ArrayList(excludedPkgs))
+            putStringArrayListExtra(PulseVpnService.EXTRA_ALLOWED_PKGS, ArrayList(allowedPkgs))
+            putExtra(PulseVpnService.EXTRA_BLOCK_IPV6, settings.blockIpv6Leaks)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            context.startForegroundService(intent)
+        } else {
+            context.startService(intent)
+        }
+        Result.success(Unit)
+    }
+
+    fun disconnect() {
+        monitorJob?.cancel()
+        monitorJob = null
+        val intent = Intent(context, PulseVpnService::class.java).apply {
+            action = PulseVpnService.ACTION_STOP
+        }
+        runCatching { context.startService(intent) }
+        onServiceDisconnected()
+    }
+
+    fun onServiceConnected() {
+        val cur = _status.value
+        _status.value = cur.copy(
+            state = ConnectionState.CONNECTED,
+            connectedSince = System.currentTimeMillis() / 1000,
+            lastError = null
+        )
+        PulseTileService.requestTileUpdate(context)
+        startMonitorLoop()
+        triggerAutoIpCheck()
+    }
+
+    fun onServiceDisconnected(error: String? = null) {
+        monitorJob?.cancel()
+        monitorJob = null
+        clashApi = null
+        _status.value = _status.value.copy(
+            state = if (error != null) ConnectionState.ERROR else ConnectionState.DISCONNECTED,
+            connectedSince = null,
+            upBps = 0,
+            downBps = 0,
+            lastError = error
+        )
+        PulseTileService.requestTileUpdate(context)
+    }
+
+    fun updateTraffic(upBps: Long, downBps: Long, totalUp: Long, totalDown: Long) {
+        _status.value = _status.value.copy(
+            upBps = upBps,
+            downBps = downBps,
+            totalUp = totalUp,
+            totalDown = totalDown
+        )
+    }
+
+    fun setError(msg: String) {
+        pushLog("error", "engine", msg)
+        _status.value = _status.value.copy(state = ConnectionState.ERROR, lastError = msg)
+        PulseTileService.requestTileUpdate(context)
+    }
+
+    suspend fun selectNode(nodeId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val node = db.getNode(nodeId) ?: return@withContext Result.failure(IllegalArgumentException("Узел не найден"))
+        val settings = db.loadSettings().copy(selectedNodeId = nodeId)
+        db.saveSettings(settings)
+
+        if (isConnected() && nodeId in activePoolIds) {
+            hotSwitchNode(node, closeConnections = true)
+        } else {
+            connectAutopilot(nodeId)
+        }
+    }
+
+    suspend fun hotSwitchNode(node: ProxyNode, closeConnections: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
+        val api = clashApi ?: return@withContext Result.failure(IllegalStateException("VPN не подключен"))
+        api.selectProxy(SingBoxConfigGen.PROXY_GROUP_TAG, node.id).onFailure { return@withContext Result.failure(it) }
+        if (closeConnections) api.closeAllConnections()
+        pushLog("info", "selector", "Переключено на ${node.name} (${node.protocol.label}, ${node.latencyMs ?: 0} ms)")
+        _status.value = _status.value.copy(activeNode = node)
+        PulseTileService.requestTileUpdate(context)
+        PulseVpnService.notifyUpdate(context)
+        triggerAutoIpCheck()
+        Result.success(Unit)
+    }
+
+    suspend fun switchToNextBest(): Result<ProxyNode> = withContext(Dispatchers.IO) {
+        val settings = db.loadSettings()
+        val curId = _status.value.activeNode?.id
+        val candidates = activePoolIds
+            .mapNotNull { db.getNode(it) }
+            .filter { it.id != curId && !it.excluded }
+            .sortedWith(compareByDescending<ProxyNode> { it.alive }.thenBy { it.score })
+
+        val next = candidates.firstOrNull()
+            ?: return@withContext Result.failure(IllegalStateException("Нет запасных узлов в пуле"))
+
+        // Short cooldown for previous node so auto-select doesn't jump back immediately
+        if (curId != null) {
+            db.getNode(curId)?.let { prev ->
+                val now = System.currentTimeMillis() / 1000
+                db.updateNodeMetrics(
+                    prev.id, prev.alive, prev.latencyMs, prev.jitterMs,
+                    prev.successRate, prev.score + settings.autoSelect.hysteresisMs + 50f,
+                    prev.failStreak, now + 180, now
+                )
+            }
+        }
+
+        hotSwitchNode(next, closeConnections = true).onFailure { return@withContext Result.failure(it) }
+        Result.success(next)
+    }
+
+    suspend fun testActivePoolNow() {
+        val api = clashApi ?: return
+        val settings = db.loadSettings()
+        val pool = selector.checkActivePool(settings, api, activePoolIds)
+        refreshPoolSummary(pool)
+    }
+
+    fun onNetworkChangedOrScreenWake() {
+        if (!isConnected()) return
+        scope.launch {
+            delay(1500)
+            val api = clashApi ?: return@launch
+            val settings = db.loadSettings()
+            pushLog("info", "network", "Сеть обновилась — быстрая перепроверка пула")
+            val pool = selector.checkActivePool(settings, api, activePoolIds)
+            refreshPoolSummary(pool)
+            val active = _status.value.activeNode ?: return@launch
+            when (val dec = selector.decideSwitch(settings, active, pool)) {
+                is AutoSelector.EvalDecision.Switch -> {
+                    pushLog("info", "selector", dec.reason)
+                    hotSwitchNode(dec.node, closeConnections = true)
+                }
+                is AutoSelector.EvalDecision.PoolExhausted -> {
+                    if (settings.autoSelectEnabled) {
+                        pushLog("warn", "selector", "Пул недоступен — автопереподключение...")
+                        disconnect()
+                        delay(600)
+                        connectAutopilot(null)
+                    }
+                }
+                AutoSelector.EvalDecision.Keep -> {
+                    api.closeAllConnections()
+                }
+            }
+        }
+    }
+
+    private fun startMonitorLoop() {
+        monitorJob?.cancel()
+        monitorJob = scope.launch {
+            // Initial pool probe right after connecting so backup chips populate immediately
+            delay(900)
+            runCatching { testActivePoolNow() }
+
+            while (isConnected()) {
+                val settings = db.loadSettings()
+                val intervalMs = settings.autoSelect.checkIntervalSecs.coerceIn(10, 300) * 1000L
+                delay(intervalMs)
+                if (!isConnected()) break
+
+                // Battery saver: skip background pings while screen is off
+                if (settings.autoSelect.pauseOnScreenOff && !isScreenOn) continue
+
+                val api = clashApi ?: continue
+                val pool = runCatching { selector.checkActivePool(settings, api, activePoolIds) }.getOrNull() ?: continue
+                refreshPoolSummary(pool)
+                val active = _status.value.activeNode ?: continue
+                when (val dec = selector.decideSwitch(settings, active, pool)) {
+                    is AutoSelector.EvalDecision.Switch -> {
+                        pushLog("info", "selector", dec.reason)
+                        hotSwitchNode(dec.node, dec.closeConnections)
+                    }
+                    is AutoSelector.EvalDecision.PoolExhausted -> {
+                        if (settings.autoSelectEnabled) {
+                            pushLog("warn", "selector", "Все узлы пула недоступны — автоматический поиск новых...")
+                            disconnect()
+                            delay(600)
+                            connectAutopilot(null)
+                            break
+                        }
+                    }
+                    AutoSelector.EvalDecision.Keep -> {}
+                }
+            }
+        }
+    }
+
+    private fun refreshPoolSummary(pool: List<ProxyNode>) {
+        val curId = _status.value.activeNode?.id
+        val updatedActive = pool.firstOrNull { it.id == curId } ?: _status.value.activeNode
+        val backups = pool.filter { it.id != curId && it.alive }.take(3)
+        val lats = pool.filter { it.alive && it.latencyMs != null }.mapNotNull { it.latencyMs }
+        val avg = if (lats.isEmpty()) null else lats.sum() / lats.size
+        _status.value = _status.value.copy(
+            activeNode = updatedActive,
+            backupNodes = backups,
+            poolCount = pool.size,
+            avgPoolLatencyMs = avg
+        )
+        PulseVpnService.notifyUpdate(context)
+    }
+
+    fun triggerAutoIpCheck() {
+        ipCheckJob?.cancel()
+        ipCheckJob = scope.launch {
+            delay(1600)
+            runMultiIpCheckNow()
+        }
+    }
+
+    suspend fun runMultiIpCheckNow(): MultiIpCheckResult {
+        val port = if (isConnected()) db.loadSettings().mixedPort else null
+        val res = NetworkCheck.runMultiSiteCheck(port)
+        _multiIpCheck.value = res
+        return res
+    }
+
+    suspend fun getLiveConnections(): List<LiveConnection> = withContext(Dispatchers.IO) {
+        clashApi?.getConnections()?.getOrNull()?.connections ?: emptyList()
+    }
+
+    fun exportProfileJson(includeSubs: Boolean): String {
+        val settings = db.loadSettings().copy(selectedNodeId = null)
+        val subs = if (includeSubs) {
+            db.listSubscriptions().map { ExportedSub(it.name, it.url, it.enabled, it.autoUpdate) }
+        } else emptyList()
+        return jsonCodec.encodeToString(AndroidProfileBundle(settings = settings, subscriptions = subs))
+    }
+
+    suspend fun importProfileJson(raw: String, importSubs: Boolean): Pair<Int, Int> = withContext(Dispatchers.IO) {
+        val bundle = jsonCodec.decodeFromString<AndroidProfileBundle>(raw)
+        val cur = db.loadSettings()
+        db.saveSettings(bundle.settings.copy(clashApiSecret = cur.clashApiSecret))
+        var added = 0
+        var skipped = 0
+        if (importSubs) {
+            val newIds = mutableSetOf<String>()
+            for (s in bundle.subscriptions) {
+                if (db.findSubscriptionByUrl(s.url) != null) {
+                    skipped++
+                } else {
+                    val created = db.addSubscription(s.name, s.url, s.enabled, s.autoUpdate)
+                    newIds.add(created.id)
+                    added++
+                }
+            }
+            if (newIds.isNotEmpty()) fetcher.refreshSubscriptions(newIds)
+        }
+        added to skipped
+    }
+}

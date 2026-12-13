@@ -1,0 +1,309 @@
+package dev.pulsevpn.android.engine
+
+import dev.pulsevpn.android.data.Parsers
+import dev.pulsevpn.android.data.PulseDb
+import dev.pulsevpn.android.model.AppSettings
+import dev.pulsevpn.android.model.ProxyNode
+import dev.pulsevpn.android.model.ScanProgress
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import java.io.File
+import kotlin.math.abs
+
+class AutoSelector(
+    private val db: PulseDb,
+    private val singboxBin: File,
+    private val runtimeDir: File,
+    private val onLog: (String, String, String) -> Unit
+) {
+    private val _scanProgress = MutableStateFlow(ScanProgress())
+    val scanProgress: StateFlow<ScanProgress> = _scanProgress
+
+    private val scanMutex = Mutex()
+    private val betterStreak = HashMap<String, Int>()
+
+    companion object {
+        private const val BATCH_SIZE = 70
+        private const val CONCURRENT_PROBES = 24
+
+        fun computeScore(latencyMs: Int, jitterMs: Int, successRate: Float): Float {
+            val penalty = (1f - successRate.coerceIn(0f, 1f)) * 500f
+            return latencyMs + jitterMs * 1.5f + penalty
+        }
+    }
+
+    fun buildActivePool(settings: AppSettings): List<ProxyNode> {
+        val now = System.currentTimeMillis() / 1000
+        val poolLimit = settings.autoSelect.poolSize.coerceIn(5, 50)
+        val all = db.listNodes(onlyEnabledSubs = true)
+
+        val candidates = all.filter { n ->
+            if (settings.selectedNodeId == n.id) return@filter true
+            if (Parsers.isExcludedOrInfoNode(n, settings.autoSelect.excludedKeywords, settings.autoSelect.excludedCountries)) {
+                return@filter false
+            }
+            if (n.cooldownUntil != null && n.cooldownUntil > now && !n.pinned) return@filter false
+            true
+        }.sortedWith(
+            compareByDescending<ProxyNode> { it.pinned }
+                .thenByDescending { it.alive }
+                .thenBy { it.score }
+        ).toMutableList()
+
+        val pool = mutableListOf<ProxyNode>()
+        val perSub = HashMap<String, Int>()
+        val overflow = mutableListOf<ProxyNode>()
+
+        settings.selectedNodeId?.let { selId ->
+            val idx = candidates.indexOfFirst { it.id == selId }
+            if (idx >= 0) {
+                val n = candidates.removeAt(idx)
+                perSub[n.subscriptionId] = (perSub[n.subscriptionId] ?: 0) + 1
+                pool.add(n)
+            }
+        }
+
+        val maxPerSub = (poolLimit / 3).coerceAtLeast(4)
+        for (n in candidates) {
+            if (pool.size >= poolLimit) break
+            val cnt = perSub[n.subscriptionId] ?: 0
+            if (n.pinned || cnt < maxPerSub) {
+                perSub[n.subscriptionId] = cnt + 1
+                pool.add(n)
+            } else {
+                overflow.add(n)
+            }
+        }
+        for (n in overflow) {
+            if (pool.size >= poolLimit) break
+            pool.add(n)
+        }
+        return pool
+    }
+
+    suspend fun scanAllNodes(settings: AppSettings): ScanProgress = withContext(Dispatchers.IO) {
+        scanMutex.withLock {
+            if (!singboxBin.exists()) {
+                val p = ScanProgress(false, "libsingbox.so не найден", 0, 0, 0)
+                _scanProgress.value = p
+                return@withContext p
+            }
+
+            val targets = db.listNodes(onlyEnabledSubs = true).filter { n ->
+                !Parsers.isExcludedOrInfoNode(n, settings.autoSelect.excludedKeywords, settings.autoSelect.excludedCountries)
+            }
+            val total = targets.size
+            if (total == 0) {
+                val p = ScanProgress(false, "Нет узлов", 0, 0, 0)
+                _scanProgress.value = p
+                return@withContext p
+            }
+
+            _scanProgress.value = ScanProgress(true, "Сканирование $total узлов...", 0, total, 0)
+            onLog("info", "selector", "Сканирование $total узлов пакетами по $BATCH_SIZE")
+            runtimeDir.mkdirs()
+
+            val scannerPort = settings.clashApiPort + 73
+            val secret = "pulse-android-scan"
+            var tested = 0
+            var alive = 0
+            val chunks = targets.chunked(BATCH_SIZE)
+
+            chunks.forEachIndexed { idx, chunk ->
+                _scanProgress.value = ScanProgress(
+                    true,
+                    "Пакет ${idx + 1}/${chunks.size} ($tested/$total)",
+                    tested,
+                    total,
+                    alive
+                )
+
+                val validChunk = filterValidBatch(chunk, scannerPort, secret)
+                if (validChunk.isNotEmpty()) {
+                    val cfgFile = File(runtimeDir, "scanner_config.json")
+                    cfgFile.writeText(SingBoxConfigGen.generateScannerConfig(validChunk, scannerPort, secret))
+
+                    val proc = runCatching {
+                        ProcessBuilder(singboxBin.absolutePath, "run", "-c", cfgFile.absolutePath)
+                            .directory(runtimeDir)
+                            .redirectErrorStream(true)
+                            .start()
+                    }.getOrNull()
+
+                    if (proc != null) {
+                        val api = ClashApiClient(scannerPort, secret)
+                        var ready = false
+                        repeat(20) {
+                            if (!ready && api.isReady()) ready = true
+                            if (!ready) delay(150)
+                        }
+
+                        if (ready) {
+                            val sem = Semaphore(CONCURRENT_PROBES)
+                            val now = System.currentTimeMillis() / 1000
+                            val updates = coroutineScope {
+                                validChunk.map { node ->
+                                    async {
+                                        sem.withPermit {
+                                            val r = api.testDelay(node.id, settings.autoSelect.testUrl, 3000)
+                                            r.fold(
+                                                onSuccess = { ms ->
+                                                    PulseDb.ScanUpdate(node.id, true, ms, computeScore(ms, 0, 0.85f), now)
+                                                },
+                                                onFailure = {
+                                                    PulseDb.ScanUpdate(node.id, false, null, 99999f, now)
+                                                }
+                                            )
+                                        }
+                                    }
+                                }.awaitAll()
+                            }
+                            alive += updates.count { it.alive }
+                            db.batchUpdateScanResults(updates)
+                        }
+                        runCatching { proc.destroyForcibly() }
+                    }
+                }
+                tested += chunk.size
+                _scanProgress.value = ScanProgress(true, "Проверено $tested/$total", tested, total, alive)
+            }
+
+            val done = ScanProgress(false, "Готово: $alive живых из $total", total, total, alive)
+            _scanProgress.value = done
+            onLog("info", "selector", "Сканирование завершено: $alive живых из $total")
+            done
+        }
+    }
+
+    suspend fun checkActivePool(
+        settings: AppSettings,
+        api: ClashApiClient,
+        poolIds: List<String>
+    ): List<ProxyNode> = withContext(Dispatchers.IO) {
+        if (poolIds.isEmpty()) return@withContext emptyList()
+        val now = System.currentTimeMillis() / 1000
+        val cooldownSecs = settings.autoSelect.cooldownMins * 60L
+        val sem = Semaphore(10)
+
+        val measured = coroutineScope {
+            poolIds.map { id ->
+                async {
+                    sem.withPermit {
+                        val r1 = api.testDelay(id, settings.autoSelect.testUrl, 3200)
+                        val res = if (r1.isSuccess && settings.autoSelect.secondaryTestUrl.isNotBlank()) {
+                            val ms1 = r1.getOrThrow()
+                            val r2 = api.testDelay(id, settings.autoSelect.secondaryTestUrl, 3200)
+                            Result.success(r2.fold({ (ms1 + it) / 2 }, { ms1 + 120 }))
+                        } else r1
+                        id to res
+                    }
+                }
+            }.awaitAll()
+        }
+
+        val updated = mutableListOf<ProxyNode>()
+        for ((id, res) in measured) {
+            val node = db.getNode(id) ?: continue
+            val next = res.fold(
+                onSuccess = { ms ->
+                    val prevLat = node.latencyMs ?: ms
+                    val jitter = abs(ms - prevLat)
+                    val emaLat = (prevLat * 0.5f + ms * 0.5f).toInt()
+                    val emaJit = ((node.jitterMs ?: jitter) * 0.6f + jitter * 0.4f).toInt()
+                    val sr = (node.successRate * 0.75f + 0.25f).coerceIn(0f, 1f)
+                    val score = computeScore(emaLat, emaJit, sr)
+                    db.updateNodeMetrics(id, true, emaLat, emaJit, sr, score, 0, null, now)
+                    node.copy(alive = true, latencyMs = emaLat, jitterMs = emaJit, successRate = sr, score = score, failStreak = 0, cooldownUntil = null, lastTested = now)
+                },
+                onFailure = {
+                    val streak = node.failStreak + 1
+                    val sr = (node.successRate * 0.6f).coerceIn(0f, 1f)
+                    val cd = if (streak >= settings.autoSelect.failoverThreshold) now + cooldownSecs else node.cooldownUntil
+                    db.updateNodeMetrics(id, false, node.latencyMs, node.jitterMs, sr, 99999f, streak, cd, now)
+                    node.copy(alive = false, successRate = sr, score = 99999f, failStreak = streak, cooldownUntil = cd, lastTested = now)
+                }
+            )
+            updated.add(next)
+        }
+        updated.sortedWith(compareByDescending<ProxyNode> { it.alive }.thenBy { it.score })
+    }
+
+    sealed class EvalDecision {
+        data object Keep : EvalDecision()
+        data class Switch(val node: ProxyNode, val closeConnections: Boolean, val reason: String) : EvalDecision()
+        data object PoolExhausted : EvalDecision()
+    }
+
+    fun decideSwitch(
+        settings: AppSettings,
+        activeNode: ProxyNode,
+        pool: List<ProxyNode>
+    ): EvalDecision {
+        val refreshedActive = pool.firstOrNull { it.id == activeNode.id } ?: activeNode
+        val bestBackup = pool.firstOrNull { it.id != refreshedActive.id && it.alive && !it.excluded }
+
+        if (!refreshedActive.alive && refreshedActive.failStreak >= settings.autoSelect.failoverThreshold) {
+            return if (bestBackup != null) {
+                betterStreak.clear()
+                EvalDecision.Switch(
+                    bestBackup,
+                    closeConnections = true,
+                    reason = "Failover: ${refreshedActive.name} не отвечает → ${bestBackup.name} (${bestBackup.latencyMs ?: 0} ms)"
+                )
+            } else {
+                EvalDecision.PoolExhausted
+            }
+        }
+
+        if (!settings.autoSelectEnabled || refreshedActive.pinned) return EvalDecision.Keep
+
+        if (bestBackup != null) {
+            val improvement = refreshedActive.score - bestBackup.score
+            if (improvement >= settings.autoSelect.hysteresisMs) {
+                val c = (betterStreak[bestBackup.id] ?: 0) + 1
+                betterStreak[bestBackup.id] = c
+                if (c >= settings.autoSelect.hysteresisStreak) {
+                    betterStreak.clear()
+                    return EvalDecision.Switch(
+                        bestBackup,
+                        closeConnections = false,
+                        reason = "Автовыбор: ${bestBackup.name} стабильно быстрее (+${improvement.toInt()} очков)"
+                    )
+                }
+            } else {
+                betterStreak.clear()
+            }
+        }
+        return EvalDecision.Keep
+    }
+
+    private fun validateConfig(cfgFile: File): Boolean = runCatching {
+        val p = ProcessBuilder(singboxBin.absolutePath, "check", "-c", cfgFile.absolutePath)
+            .directory(runtimeDir)
+            .redirectErrorStream(true)
+            .start()
+        p.inputStream.readBytes()
+        p.waitFor() == 0
+    }.getOrDefault(false)
+
+    private fun filterValidBatch(nodes: List<ProxyNode>, port: Int, secret: String): List<ProxyNode> {
+        if (nodes.isEmpty()) return emptyList()
+        val f = File(runtimeDir, "scanner_check.json")
+        f.writeText(SingBoxConfigGen.generateScannerConfig(nodes, port, secret))
+        if (validateConfig(f)) return nodes
+        if (nodes.size == 1) return emptyList()
+        val mid = nodes.size / 2
+        return filterValidBatch(nodes.subList(0, mid), port, secret) +
+            filterValidBatch(nodes.subList(mid, nodes.size), port, secret)
+    }
+}
