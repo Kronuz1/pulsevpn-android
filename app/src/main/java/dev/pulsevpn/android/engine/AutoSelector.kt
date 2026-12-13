@@ -45,12 +45,10 @@ class AutoSelector(
     }
 
     companion object {
-        private const val BATCH_SIZE = 100
-        private const val CONCURRENT_PROBES = 36
+        private const val BATCH_SIZE = 160
+        private const val CONCURRENT_PROBES = 48
         private const val TCP_PREFILTER_CONCURRENCY = 96
-        private const val TCP_PREFILTER_TIMEOUT_MS = 750
-        private const val SMART_TARGET_ALIVE = 45
-        private const val SMART_MAX_PHASE2_CANDIDATES = 300
+        private const val TCP_PREFILTER_TIMEOUT_MS = 1200
 
         fun computeScore(latencyMs: Int, jitterMs: Int, successRate: Float): Float {
             val penalty = (1f - successRate.coerceIn(0f, 1f)) * 500f
@@ -205,7 +203,7 @@ class AutoSelector(
 
                 if (!cancelScanRequested) {
                     val aliveTcp = tcpResults.filter { it.second != null }
-                        .sortedBy { it.second!! }
+                        .sortedWith(compareByDescending<Pair<ProxyNode, Int?>> { it.first.alive }.thenBy { it.second!! })
                         .map { it.first }
                     val deadTcp = tcpResults.filter { it.second == null }.map { it.first }
 
@@ -215,30 +213,31 @@ class AutoSelector(
                                 deadTcp.map { PulseDb.ScanUpdate(it.id, false, null, 99999f, now) }
                             )
                         }
-                        // Put fastest TCP nodes + UDP nodes first (diversified across subscriptions)
-                        // and cap Phase 2 to top candidates so 1500-node lists finish in ~15s instead of 3 min!
-                        val interleaved = mutableListOf<ProxyNode>()
-                        val perSubFast = HashMap<String, Int>()
-                        val restTcp = mutableListOf<ProxyNode>()
-                        for (n in aliveTcp) {
-                            val cnt = perSubFast[n.subscriptionId] ?: 0
-                            if (cnt < 25) {
-                                perSubFast[n.subscriptionId] = cnt + 1
-                                interleaved.add(n)
-                            } else {
-                                restTcp.add(n)
+                        // Round-Robin interleave across subscriptions (NO truncation!) so 1st batch of 160
+                        // samples EVERY subscription fairly and finds 20-40 live servers in ~10s, while
+                        // giant mostly-dead lists (800+ nodes) scan in later background batches.
+                        val surviving = aliveTcp + udpNodes
+                        val bySub = surviving.groupBy { it.subscriptionId }
+                        val orderedQueues = bySub.values
+                            .sortedWith(
+                                compareByDescending<List<ProxyNode>> { grp -> grp.count { it.alive } }
+                                    .thenBy { it.size }
+                            )
+                            .map { ArrayDeque(it) }
+
+                        val rr = ArrayList<ProxyNode>(surviving.size)
+                        var addedAny = true
+                        while (addedAny) {
+                            addedAny = false
+                            for (q in orderedQueues) {
+                                if (q.isNotEmpty()) {
+                                    rr.add(q.removeFirst())
+                                    addedAny = true
+                                }
                             }
                         }
-                        // Insert UDP nodes (HY2/TUIC) right after top 35 fastest TCP nodes
-                        val topFirst = interleaved.take(35)
-                        val remaining = interleaved.drop(35) + restTcp
-                        val combined = topFirst + udpNodes + remaining
-                        candidates = if (onlySubId == null && combined.size > SMART_MAX_PHASE2_CANDIDATES) {
-                            combined.take(SMART_MAX_PHASE2_CANDIDATES)
-                        } else {
-                            combined
-                        }
-                        onLog("info", "selector", "TCP-фильтр отсеял ${deadTcp.size} мёртвых; проверяем Топ-${candidates.size} быстрейших")
+                        candidates = rr
+                        onLog("info", "selector", "TCP-фильтр отсеял ${deadTcp.size} мёртвых; проверяем все ${candidates.size} выживших по подпискам")
                     }
                 }
             }
@@ -301,26 +300,14 @@ class AutoSelector(
                             if (ready && !cancelScanRequested) {
                                 val sem = Semaphore(CONCURRENT_PROBES)
                                 val ts = System.currentTimeMillis() / 1000
-                                val probeUrl1 = normalizeProbeUrl(settings.autoSelect.testUrl)
-                                val probeUrl2 = settings.autoSelect.secondaryTestUrl
-                                    .takeIf { it.isNotBlank() }
-                                    ?.let { normalizeProbeUrl(it) }
-                                    ?.takeIf { it != probeUrl1 }
-                                    ?: "http://www.gstatic.com/generate_204"
+                                val probeUrl = normalizeProbeUrl(settings.autoSelect.testUrl)
                                 val updates = coroutineScope {
                                     validChunk.map { node ->
                                         async {
                                             sem.withPermit {
                                                 if (cancelScanRequested) return@withPermit null
-                                                val r1 = api.testDelay(node.id, probeUrl1, 3200)
-                                                val chosen = if (r1.isSuccess) {
-                                                    r1
-                                                } else if (!cancelScanRequested) {
-                                                    api.testDelay(node.id, probeUrl2, 2600)
-                                                } else {
-                                                    r1
-                                                }
-                                                chosen.fold(
+                                                val r = api.testDelay(node.id, probeUrl, 4500)
+                                                r.fold(
                                                     onSuccess = { ms ->
                                                         PulseDb.ScanUpdate(node.id, true, ms, computeScore(ms, 0, 0.85f), ts)
                                                     },
@@ -347,17 +334,10 @@ class AutoSelector(
                 _scanProgress.value = ScanProgress(true, "Проверено $tested/$totalPhase2", tested, totalPhase2, alive)
 
                 // Instant-Connect trigger: connect right away after early batch finds live nodes,
-                // while remaining nodes finish scanning seamlessly in the background!
-                if (!quickNotified && onQuickReady != null && (alive >= 5 || (idx >= 1 && alive >= 1))) {
+                // while ALL remaining batches finish scanning seamlessly in the background!
+                if (!quickNotified && onQuickReady != null && (alive >= 3 || (idx >= 1 && alive >= 1))) {
                     quickNotified = true
                     runCatching { onQuickReady() }
-                }
-
-                // Smart Target stop: once we already have 45+ fast live servers across subscriptions,
-                // no need to burn battery probing remaining slow tail nodes!
-                if (onlySubId == null && alive >= SMART_TARGET_ALIVE) {
-                    onLog("info", "selector", "Набрано $alive живых быстрых серверов — досрочное завершение скана")
-                    break
                 }
             }
 
