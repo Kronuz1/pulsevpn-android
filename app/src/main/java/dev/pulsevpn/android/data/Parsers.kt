@@ -963,14 +963,19 @@ object Parsers {
         return null
     }
 
+    private val legacyOverbroadKeywords = setOf("t.me", "telegram", "канал", "подпис", "website")
+    private val dummyInfoHosts = setOf("127.0.0.1", "0.0.0.0", "localhost", "::1", "example.com")
+
     fun isExcludedOrInfoNode(
         node: ProxyNode,
         excludedKeywords: List<String>,
         excludedCountries: List<String>
     ): Boolean {
         if (node.excluded) return true
+        if (node.server.lowercase() in dummyInfoHosts) return true
         val lower = node.name.lowercase()
-        if (excludedKeywords.any { kw -> kw.isNotBlank() && lower.contains(kw.lowercase()) }) return true
+        val effectiveKeywords = excludedKeywords.filter { it.trim().lowercase() !in legacyOverbroadKeywords }
+        if (effectiveKeywords.any { kw -> kw.isNotBlank() && lower.contains(kw.lowercase()) }) return true
         if (node.countryCode != null && excludedCountries.any { it.equals(node.countryCode, ignoreCase = true) }) {
             return true
         }

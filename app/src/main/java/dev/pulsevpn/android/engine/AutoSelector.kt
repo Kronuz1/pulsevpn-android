@@ -42,7 +42,7 @@ class AutoSelector(
 
     companion object {
         private const val BATCH_SIZE = 70
-        private const val CONCURRENT_PROBES = 24
+        private const val CONCURRENT_PROBES = 14
 
         fun computeScore(latencyMs: Int, jitterMs: Int, successRate: Float): Float {
             val penalty = (1f - successRate.coerceIn(0f, 1f)) * 500f
@@ -182,19 +182,33 @@ class AutoSelector(
                             if (ready && !cancelScanRequested) {
                                 val sem = Semaphore(CONCURRENT_PROBES)
                                 val now = System.currentTimeMillis() / 1000
-                                val probeUrl = normalizeProbeUrl(settings.autoSelect.testUrl)
+                                val probeUrl1 = normalizeProbeUrl(settings.autoSelect.testUrl)
+                                val probeUrl2 = settings.autoSelect.secondaryTestUrl
+                                    .takeIf { it.isNotBlank() }
+                                    ?.let { normalizeProbeUrl(it) }
+                                    ?.takeIf { it != probeUrl1 }
+                                    ?: "http://www.gstatic.com/generate_204"
                                 val updates = coroutineScope {
                                     validChunk.map { node ->
                                         async {
                                             sem.withPermit {
                                                 if (cancelScanRequested) return@withPermit null
-                                                val r = api.testDelay(node.id, probeUrl, 3000)
-                                                r.fold(
+                                                // Try primary URL (4.5s), fall back to secondary URL if blocked/timed out
+                                                val r1 = api.testDelay(node.id, probeUrl1, 4500)
+                                                val chosen = if (r1.isSuccess) {
+                                                    r1
+                                                } else if (!cancelScanRequested) {
+                                                    api.testDelay(node.id, probeUrl2, 4500)
+                                                } else {
+                                                    r1
+                                                }
+                                                chosen.fold(
                                                     onSuccess = { ms ->
                                                         if (cancelScanRequested) {
                                                             PulseDb.ScanUpdate(node.id, true, ms, computeScore(ms, 0, 0.85f), now)
                                                         } else {
-                                                            val warmMs = api.testDelay(node.id, probeUrl, 2500).getOrNull()
+                                                            val warmUrl = if (r1.isSuccess) probeUrl1 else probeUrl2
+                                                            val warmMs = api.testDelay(node.id, warmUrl, 3000).getOrNull()
                                                             val finalMs = if (warmMs != null) minOf(ms, warmMs) else ms
                                                             PulseDb.ScanUpdate(node.id, true, finalMs, computeScore(finalMs, 0, 0.85f), now)
                                                         }
@@ -246,17 +260,20 @@ class AutoSelector(
 
         val url1 = normalizeProbeUrl(settings.autoSelect.testUrl)
         val url2 = settings.autoSelect.secondaryTestUrl.takeIf { it.isNotBlank() }?.let { normalizeProbeUrl(it) }
+            ?: "http://www.gstatic.com/generate_204"
         val measured = coroutineScope {
             poolIds.map { id ->
                 async {
                     sem.withPermit {
-                        val r1 = api.testDelay(id, url1, 3000)
-                        val res = if (r1.isSuccess && url2 != null) {
+                        val r1 = api.testDelay(id, url1, 4000)
+                        val res = if (r1.isSuccess) {
                             val ms1 = r1.getOrThrow()
-                            val r2 = api.testDelay(id, url2, 3000)
-                            // Take the cleaner/warmer RTT of the two probes instead of inflating with cold-start spike
-                            Result.success(r2.fold({ minOf(ms1, it) }, { ms1 + 60 }))
-                        } else r1
+                            val r2 = api.testDelay(id, url2, 3500)
+                            Result.success(r2.fold({ minOf(ms1, it) }, { ms1 }))
+                        } else {
+                            // Primary failed (e.g. Cloudflare blocked on this node) -> fallback to secondary URL!
+                            api.testDelay(id, url2, 4000)
+                        }
                         id to res
                     }
                 }
@@ -304,11 +321,16 @@ class AutoSelector(
     fun decideSwitch(
         settings: AppSettings,
         activeNode: ProxyNode,
-        pool: List<ProxyNode>
+        pool: List<ProxyNode>,
+        skippedIds: Set<String> = emptySet(),
+        manualChoiceActive: Boolean = false
     ): EvalDecision {
         val refreshedActive = pool.firstOrNull { it.id == activeNode.id } ?: activeNode
-        val bestBackup = pool.firstOrNull { it.id != refreshedActive.id && it.alive && !it.excluded }
+        // Prefer healthy backups that the user has NOT manually skipped in this session
+        val bestBackup = pool.firstOrNull { it.id != refreshedActive.id && it.alive && !it.excluded && it.id !in skippedIds }
+            ?: pool.firstOrNull { it.id != refreshedActive.id && it.alive && !it.excluded }
 
+        // 1. Always rescue with Failover if active node actually died
         if (!refreshedActive.alive && refreshedActive.failStreak >= settings.autoSelect.failoverThreshold) {
             return if (bestBackup != null) {
                 betterStreak.clear()
@@ -322,19 +344,21 @@ class AutoSelector(
             }
         }
 
-        if (!settings.autoSelectEnabled || refreshedActive.pinned) return EvalDecision.Keep
+        // 2. Respect user's manual selection / "Next node" skips: don't jump back to a skipped node!
+        if (!settings.autoSelectEnabled || refreshedActive.pinned || manualChoiceActive) return EvalDecision.Keep
 
-        if (bestBackup != null) {
-            val improvement = refreshedActive.score - bestBackup.score
+        val nonSkippedBest = pool.firstOrNull { it.id != refreshedActive.id && it.alive && !it.excluded && it.id !in skippedIds }
+        if (nonSkippedBest != null) {
+            val improvement = refreshedActive.score - nonSkippedBest.score
             if (improvement >= settings.autoSelect.hysteresisMs) {
-                val c = (betterStreak[bestBackup.id] ?: 0) + 1
-                betterStreak[bestBackup.id] = c
+                val c = (betterStreak[nonSkippedBest.id] ?: 0) + 1
+                betterStreak[nonSkippedBest.id] = c
                 if (c >= settings.autoSelect.hysteresisStreak) {
                     betterStreak.clear()
                     return EvalDecision.Switch(
-                        bestBackup,
+                        nonSkippedBest,
                         closeConnections = false,
-                        reason = "Автовыбор: ${bestBackup.name} стабильно быстрее (+${improvement.toInt()} очков)"
+                        reason = "Автовыбор: ${nonSkippedBest.name} стабильно быстрее (+${improvement.toInt()} очков)"
                     )
                 }
             } else {

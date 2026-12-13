@@ -299,7 +299,7 @@ object SingBoxConfigGen {
                     .put(
                         "servers",
                         JSONArray().put(
-                            JSONObject().put("tag", "dns_local").put("type", "udp").put("server", "77.88.8.8")
+                            JSONObject().put("tag", "dns_local").put("type", "local")
                         )
                     )
                     .put("final", "dns_local")

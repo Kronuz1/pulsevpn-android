@@ -99,7 +99,7 @@ data class ProxyNode(
 
 @Serializable
 data class AutoSelectSettings(
-    val poolSize: Int = 25,
+    val poolSize: Int = 35,
     val testUrl: String = "http://cp.cloudflare.com/generate_204",
     val secondaryTestUrl: String = "http://www.gstatic.com/generate_204",
     val checkIntervalSecs: Int = 30,
@@ -112,7 +112,7 @@ data class AutoSelectSettings(
     val excludedCountries: List<String> = emptyList(),
     val excludedKeywords: List<String> = listOf(
         "expire", "traffic", "reset", "remaining",
-        "истек", "трафик", "канал", "подпис", "t.me", "telegram", "website"
+        "истекает", "осталось", "трафик", "баланс"
     )
 )
 

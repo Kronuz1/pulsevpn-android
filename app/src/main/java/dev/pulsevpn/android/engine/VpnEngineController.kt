@@ -62,6 +62,8 @@ class VpnEngineController(
     val speedHistory: StateFlow<List<Long>> = _speedHistory
 
     private val connectMutex = Mutex()
+    private val skippedNodeIds = LinkedHashSet<String>()
+    @Volatile private var manualChoiceActive: Boolean = false
 
     val selector = AutoSelector(db, singboxBin, runtimeDir) { level, src, msg ->
         pushLog(level, src, msg)
@@ -139,6 +141,11 @@ class VpnEngineController(
         if (requestedNodeId != null) {
             settings = settings.copy(selectedNodeId = requestedNodeId)
             db.saveSettings(settings)
+            manualChoiceActive = true
+            synchronized(skippedNodeIds) { skippedNodeIds.remove(requestedNodeId) }
+        } else {
+            manualChoiceActive = false
+            synchronized(skippedNodeIds) { skippedNodeIds.clear() }
         }
 
         _status.value = _status.value.copy(state = ConnectionState.SCANNING, lastError = null)
@@ -273,6 +280,8 @@ class VpnEngineController(
         monitorJob?.cancel()
         monitorJob = null
         clashApi = null
+        manualChoiceActive = false
+        synchronized(skippedNodeIds) { skippedNodeIds.clear() }
         _speedHistory.value = emptyList()
         _status.value = _status.value.copy(
             state = if (error != null) ConnectionState.ERROR else ConnectionState.DISCONNECTED,
@@ -307,6 +316,8 @@ class VpnEngineController(
         val node = db.getNode(nodeId) ?: return@withContext Result.failure(IllegalArgumentException("Узел не найден"))
         val settings = db.loadSettings().copy(selectedNodeId = nodeId)
         db.saveSettings(settings)
+        manualChoiceActive = true
+        synchronized(skippedNodeIds) { skippedNodeIds.remove(nodeId) }
 
         if (isConnected() && nodeId in activePoolIds) {
             hotSwitchNode(node, closeConnections = true)
@@ -320,7 +331,13 @@ class VpnEngineController(
         api.selectProxy(SingBoxConfigGen.PROXY_GROUP_TAG, node.id).onFailure { return@withContext Result.failure(it) }
         if (closeConnections) api.closeAllConnections()
         pushLog("info", "selector", "Переключено на ${node.name} (${node.protocol.label}, ${node.latencyMs ?: 0} ms)")
-        _status.value = _status.value.copy(activeNode = node)
+        val poolNodes = activePoolIds.mapNotNull { db.getNode(it) }
+            .sortedWith(compareByDescending<ProxyNode> { it.alive }.thenBy { it.score })
+        val skippedCopy = synchronized(skippedNodeIds) { skippedNodeIds.toSet() }
+        val nextBackups = poolNodes.filter { it.id != node.id && it.alive && !it.excluded && it.id !in skippedCopy }
+            .ifEmpty { poolNodes.filter { it.id != node.id && it.alive && !it.excluded } }
+            .take(3)
+        _status.value = _status.value.copy(activeNode = node, backupNodes = nextBackups)
         PulseTileService.requestTileUpdate(context)
         PulseVpnService.notifyUpdate(context)
         triggerAutoIpCheck()
@@ -328,28 +345,36 @@ class VpnEngineController(
     }
 
     suspend fun switchToNextBest(): Result<ProxyNode> = withContext(Dispatchers.IO) {
-        val settings = db.loadSettings()
         val curId = _status.value.activeNode?.id
-        val candidates = activePoolIds
+        val allPoolNodes = activePoolIds
             .mapNotNull { db.getNode(it) }
-            .filter { it.id != curId && !it.excluded }
+            .filter { !it.excluded }
             .sortedWith(compareByDescending<ProxyNode> { it.alive }.thenBy { it.score })
 
-        val next = candidates.firstOrNull()
-            ?: return@withContext Result.failure(IllegalStateException("Нет запасных узлов в пуле"))
-
-        // Short cooldown for previous node so auto-select doesn't jump back immediately
-        if (curId != null) {
-            db.getNode(curId)?.let { prev ->
-                val now = System.currentTimeMillis() / 1000
-                db.updateNodeMetrics(
-                    prev.id, prev.alive, prev.latencyMs, prev.jitterMs,
-                    prev.successRate, prev.score + settings.autoSelect.hysteresisMs + 50f,
-                    prev.failStreak, now + 180, now
-                )
-            }
+        if (allPoolNodes.size <= 1) {
+            return@withContext Result.failure(IllegalStateException("Нет запасных узлов в пуле"))
         }
 
+        // Remember skipped node so subsequent taps cycle through ALL nodes (#1 -> #2 -> #3 -> ... -> #N)
+        // instead of bouncing back to #1!
+        val next = synchronized(skippedNodeIds) {
+            if (curId != null) skippedNodeIds.add(curId)
+            val unvisitedAlive = allPoolNodes.filter { it.id != curId && it.alive && it.id !in skippedNodeIds }
+            val unvisitedAny = if (unvisitedAlive.isNotEmpty()) unvisitedAlive else {
+                allPoolNodes.filter { it.id != curId && it.id !in skippedNodeIds }
+            }
+            if (unvisitedAny.isNotEmpty()) {
+                unvisitedAny.first()
+            } else {
+                // Completed a full round through the entire pool -> start fresh cycle!
+                skippedNodeIds.clear()
+                if (curId != null) skippedNodeIds.add(curId)
+                allPoolNodes.firstOrNull { it.id != curId && it.alive }
+                    ?: allPoolNodes.firstOrNull { it.id != curId }
+            }
+        } ?: return@withContext Result.failure(IllegalStateException("Нет запасных узлов в пуле"))
+
+        manualChoiceActive = true
         hotSwitchNode(next, closeConnections = true).onFailure { return@withContext Result.failure(it) }
         Result.success(next)
     }
@@ -379,7 +404,8 @@ class VpnEngineController(
             val pool = selector.checkActivePool(settings, api, activePoolIds)
             refreshPoolSummary(pool)
             val active = _status.value.activeNode ?: return@launch
-            when (val dec = selector.decideSwitch(settings, active, pool)) {
+            val skippedSnap = synchronized(skippedNodeIds) { skippedNodeIds.toSet() }
+            when (val dec = selector.decideSwitch(settings, active, pool, skippedSnap, manualChoiceActive)) {
                 is AutoSelector.EvalDecision.Switch -> {
                     pushLog("info", "selector", dec.reason)
                     hotSwitchNode(dec.node, closeConnections = true)
@@ -419,7 +445,8 @@ class VpnEngineController(
                 val pool = runCatching { selector.checkActivePool(settings, api, activePoolIds) }.getOrNull() ?: continue
                 refreshPoolSummary(pool)
                 val active = _status.value.activeNode ?: continue
-                when (val dec = selector.decideSwitch(settings, active, pool)) {
+                val skippedSnap = synchronized(skippedNodeIds) { skippedNodeIds.toSet() }
+                when (val dec = selector.decideSwitch(settings, active, pool, skippedSnap, manualChoiceActive)) {
                     is AutoSelector.EvalDecision.Switch -> {
                         pushLog("info", "selector", dec.reason)
                         hotSwitchNode(dec.node, dec.closeConnections)
@@ -442,7 +469,10 @@ class VpnEngineController(
     private fun refreshPoolSummary(pool: List<ProxyNode>) {
         val curId = _status.value.activeNode?.id
         val updatedActive = pool.firstOrNull { it.id == curId } ?: _status.value.activeNode
-        val backups = pool.filter { it.id != curId && it.alive }.take(3)
+        val skippedSnap = synchronized(skippedNodeIds) { skippedNodeIds.toSet() }
+        val backups = pool.filter { it.id != curId && it.alive && !it.excluded && it.id !in skippedSnap }
+            .ifEmpty { pool.filter { it.id != curId && it.alive && !it.excluded } }
+            .take(3)
         val lats = pool.filter { it.alive && it.latencyMs != null }.mapNotNull { it.latencyMs }
         val avg = if (lats.isEmpty()) null else lats.sum() / lats.size
         _status.value = _status.value.copy(
