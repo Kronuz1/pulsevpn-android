@@ -284,6 +284,8 @@ class MainActivity : ComponentActivity() {
                                         lastConfigJson = lastConfigJson,
                                         updateInfo = updateInfo,
                                         busyAction = busyAction,
+                                        defaultDeviceHwid = vm.defaultDeviceHwid,
+                                        deviceLabel = vm.deviceLabel,
                                         onUpdateSettings = { reconnect, block -> vm.updateSettings(reconnect, block) },
                                         onSelectAccent = { vm.setAccent(it) },
                                         onToggleDarkTheme = { vm.toggleDarkTheme() },
@@ -297,7 +299,8 @@ class MainActivity : ComponentActivity() {
                                             importProfileLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
                                         },
                                         onCheckUpdates = { vm.checkUpdates() },
-                                        onOpenUrl = { url -> openExternalUrl(url) }
+                                        onOpenUrl = { url -> openExternalUrl(url) },
+                                        onToast = { msg -> vm.showToast(msg) }
                                     )
                                 }
                             }

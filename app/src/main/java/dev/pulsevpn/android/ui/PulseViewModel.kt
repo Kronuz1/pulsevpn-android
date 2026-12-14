@@ -17,6 +17,7 @@ import dev.pulsevpn.android.model.InstalledAppInfo
 import dev.pulsevpn.android.model.LiveConnection
 import dev.pulsevpn.android.model.ProxyNode
 import dev.pulsevpn.android.model.Subscription
+import dev.pulsevpn.android.util.DeviceIdentity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -64,6 +65,8 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     val logs = controller.logs
     val lastConfigJson = controller.lastConfigJson
     val speedHistory = controller.speedHistory
+    val defaultDeviceHwid: String by lazy { DeviceIdentity.resolveDefaultHwid(app, db) }
+    val deviceLabel: String by lazy { "Android ${DeviceIdentity.currentOsVersion()} · ${DeviceIdentity.currentDeviceModel()}" }
 
     var onNeedVpnPermission: ((pendingNodeId: String?) -> Unit)? = null
     private var appSplitReconnectJob: Job? = null

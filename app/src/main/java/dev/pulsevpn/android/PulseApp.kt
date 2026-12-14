@@ -4,6 +4,7 @@ import android.app.Application
 import dev.pulsevpn.android.data.PulseDb
 import dev.pulsevpn.android.data.SubscriptionFetcher
 import dev.pulsevpn.android.engine.VpnEngineController
+import dev.pulsevpn.android.util.DeviceIdentity
 
 class PulseApp : Application() {
     lateinit var db: PulseDb
@@ -20,6 +21,9 @@ class PulseApp : Application() {
         controller = VpnEngineController(this, db, fetcher)
         fetcher.proxyProvider = {
             controller.currentLocalProxy()
+        }
+        fetcher.deviceHeadersProvider = {
+            DeviceIdentity.resolveDeviceHeaders(this, db, db.loadSettings(), BuildConfig.VERSION_NAME)
         }
         controller.warmUpOnStart()
     }

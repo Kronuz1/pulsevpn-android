@@ -838,7 +838,8 @@ class VpnEngineController(
         val settings = db.loadSettings().copy(
             selectedNodeId = null,
             clashApiSecret = "",
-            localProxyPassword = ""
+            localProxyPassword = "",
+            customHwid = ""
         )
         val subs = if (includeSubs) {
             db.listSubscriptions().map { ExportedSub(it.name, it.url, it.enabled, it.autoUpdate) }

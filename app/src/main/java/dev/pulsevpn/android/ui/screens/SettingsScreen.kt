@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SystemUpdate
@@ -39,6 +40,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -54,6 +57,7 @@ import dev.pulsevpn.android.ui.components.GlassToggle
 import dev.pulsevpn.android.ui.theme.LocalPulsePalette
 import dev.pulsevpn.android.ui.theme.accentSwatchColor
 import dev.pulsevpn.android.ui.theme.countryCodeToFlag
+import dev.pulsevpn.android.util.DeviceIdentity
 
 @Composable
 fun SettingsScreen(
@@ -61,6 +65,8 @@ fun SettingsScreen(
     lastConfigJson: String,
     updateInfo: UpdateInfo?,
     busyAction: String?,
+    defaultDeviceHwid: String,
+    deviceLabel: String,
     onUpdateSettings: (reconnectIfActive: Boolean, (AppSettings) -> AppSettings) -> Unit,
     onSelectAccent: (AccentTheme) -> Unit,
     onToggleDarkTheme: () -> Unit,
@@ -68,13 +74,17 @@ fun SettingsScreen(
     onExportProfile: (includeSubs: Boolean) -> Unit,
     onImportProfile: (includeSubs: Boolean) -> Unit,
     onCheckUpdates: () -> Unit,
-    onOpenUrl: (String) -> Unit
+    onOpenUrl: (String) -> Unit,
+    onToast: (String) -> Unit
 ) {
     val p = LocalPulsePalette.current
+    val clipboard = LocalClipboardManager.current
     var directDnsText by remember(settings.directDns) { mutableStateOf(settings.directDns) }
     var remoteDnsText by remember(settings.remoteDns) { mutableStateOf(settings.remoteDns) }
+    var customHwidText by remember(settings.customHwid) { mutableStateOf(settings.customHwid) }
     var includeSubsInProfile by remember { mutableStateOf(false) }
     var showConfigJson by remember { mutableStateOf(false) }
+    val effectiveHwid = DeviceIdentity.sanitizeCustomHwid(settings.customHwid).ifEmpty { defaultDeviceHwid }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -467,6 +477,131 @@ fun SettingsScreen(
                         checked = settings.adblockEnabled,
                         onCheckedChange = { v -> onUpdateSettings(true) { it.copy(adblockEnabled = v) } }
                     )
+                }
+            }
+        }
+
+        // 3.5. Подписки и HWID устройства (Remnawave / Happ / device limit)
+        item {
+            GlassCard {
+                Text("HWID устройства (подписки)", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = p.textPrimary)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Передаёт заголовки x-hwid, x-device-os, x-ver-os и x-device-model при обновлении подписок с привязкой к устройству.",
+                    fontSize = 11.sp,
+                    color = p.textSecondary
+                )
+                Spacer(Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                        Text("Передавать HWID устройства", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = p.textPrimary)
+                        Text(deviceLabel, fontSize = 11.sp, color = p.textSecondary)
+                    }
+                    GlassToggle(
+                        checked = settings.sendDeviceHwid,
+                        onCheckedChange = { v -> onUpdateSettings(false) { it.copy(sendDeviceHwid = v) } }
+                    )
+                }
+
+                if (settings.sendDeviceHwid) {
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(p.cardSubtle)
+                            .border(1.dp, p.border, RoundedCornerShape(12.dp))
+                            .clickable {
+                                clipboard.setText(AnnotatedString(effectiveHwid))
+                                onToast("HWID скопирован: $effectiveHwid")
+                            }
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                if (settings.customHwid.isNotBlank()) "Активный HWID (свой)" else "Активный HWID (авто)",
+                                fontSize = 10.sp,
+                                color = p.textSecondary
+                            )
+                            Text(
+                                effectiveHwid,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Medium,
+                                color = p.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Icon(
+                            Icons.Rounded.ContentCopy,
+                            contentDescription = "Копировать HWID",
+                            tint = p.accentText,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = customHwidText,
+                        onValueChange = { customHwidText = it.take(36) },
+                        label = { Text("Свой HWID (оставьте пустым для авто)", fontSize = 11.sp) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = p.textPrimary,
+                            unfocusedTextColor = p.textPrimary,
+                            focusedBorderColor = p.accent,
+                            unfocusedBorderColor = p.border
+                        )
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(CircleShape)
+                                .background(p.accentSoft)
+                                .border(1.dp, p.accentBorder, CircleShape)
+                                .clickable {
+                                    val clean = DeviceIdentity.sanitizeCustomHwid(customHwidText)
+                                    customHwidText = clean
+                                    onUpdateSettings(false) { it.copy(customHwid = clean) }
+                                    onToast(if (clean.isEmpty()) "Используется авто HWID" else "HWID сохранён")
+                                }
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("Сохранить HWID", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = p.accentText)
+                        }
+                        if (settings.customHwid.isNotBlank() || customHwidText.isNotBlank()) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(p.cardSubtle)
+                                    .border(1.dp, p.border, CircleShape)
+                                    .clickable {
+                                        customHwidText = ""
+                                        onUpdateSettings(false) { it.copy(customHwid = "") }
+                                        onToast("Сброшено на авто HWID")
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("Авто", fontSize = 12.sp, color = p.textSecondary)
+                            }
+                        }
+                    }
                 }
             }
         }

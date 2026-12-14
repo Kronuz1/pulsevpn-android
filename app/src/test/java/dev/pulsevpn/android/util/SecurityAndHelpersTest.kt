@@ -119,4 +119,20 @@ class SecurityAndHelpersTest {
             PulseDb.normalizeSubUrl("https://example.com/")
         )
     }
+
+    @Test
+    fun `DeviceIdentity derives deterministic HWID within 36 chars and formats device model`() {
+        val h1 = DeviceIdentity.deriveHwidFromSeed("android-id-sample-1234")
+        val h2 = DeviceIdentity.deriveHwidFromSeed("android-id-sample-1234")
+        val h3 = DeviceIdentity.deriveHwidFromSeed("other-device")
+        assertEquals(h1, h2)
+        assertNotEquals(h1, h3)
+        assertEquals(24, h1.length)
+        assertTrue(h1.length <= 36)
+
+        assertEquals("vivo V2361A", DeviceIdentity.formatDeviceModel("vivo", "V2361A"))
+        assertEquals("Samsung SM-S918B", DeviceIdentity.formatDeviceModel("samsung", "Samsung SM-S918B"))
+        assertEquals("custom_HWID-01.a", DeviceIdentity.sanitizeCustomHwid("  custom_HWID-01.a\r\n!@#  "))
+        assertEquals(36, DeviceIdentity.sanitizeCustomHwid("a".repeat(60)).length)
+    }
 }

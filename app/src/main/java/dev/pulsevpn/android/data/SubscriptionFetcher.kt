@@ -1,7 +1,9 @@
 package dev.pulsevpn.android.data
 
+import dev.pulsevpn.android.BuildConfig
 import dev.pulsevpn.android.model.LocalProxyConfig
 import dev.pulsevpn.android.model.Subscription
+import dev.pulsevpn.android.util.DeviceIdentity
 import dev.pulsevpn.android.util.SecurityUtils
 import dev.pulsevpn.android.util.SecurityUtils.applyLocalProxy
 import kotlinx.coroutines.Dispatchers
@@ -31,6 +33,9 @@ class SubscriptionFetcher(private val db: PulseDb) {
 
     @Volatile
     var proxyProvider: (() -> LocalProxyConfig?)? = null
+
+    @Volatile
+    var deviceHeadersProvider: (() -> DeviceIdentity.DeviceHeaders?)? = null
 
     private val directClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -174,16 +179,44 @@ class SubscriptionFetcher(private val db: PulseDb) {
             return@runCatching FetchedSub(nodes, null, null, null, null, null)
         }
 
-        val req = Request.Builder()
-            .url(trimmed)
-            .header("User-Agent", "sing-box/1.14 PulseVPN-Android/1.2")
-            .build()
+        val deviceHeaders = deviceHeadersProvider?.invoke()
+        val reqBuilder = Request.Builder().url(trimmed)
+        if (deviceHeaders != null) {
+            reqBuilder
+                .header("User-Agent", deviceHeaders.userAgent)
+                .header("x-hwid", deviceHeaders.hwid)
+                .header("x-device-os", deviceHeaders.deviceOs)
+                .header("x-ver-os", deviceHeaders.osVersion)
+                .header("x-device-model", deviceHeaders.deviceModel)
+        } else {
+            reqBuilder.header("User-Agent", "sing-box/1.14 PulseVPN-Android/${BuildConfig.VERSION_NAME}")
+        }
+        val req = reqBuilder.build()
 
         var lastErr: Throwable? = null
         for (client in buildClients()) {
             val attempt = runCatching {
                 client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                    val maxDevicesReached = resp.header("x-hwid-max-devices-reached")
+                        ?.equals("true", ignoreCase = true) == true
+                    if (maxDevicesReached) {
+                        throw HwidLimitException("Достигнут лимит устройств (HWID) по подписке")
+                    }
+                    if (!resp.isSuccessful) {
+                        val errBody = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
+                        val lower = errBody.lowercase()
+                        if (resp.code in setOf(400, 403, 422, 429) &&
+                            (lower.contains("hwid") || lower.contains("device limit") || lower.contains("max devices") || lower.contains("лимит устройств"))
+                        ) {
+                            val msg = if (deviceHeaders == null) {
+                                "Подписка требует HWID — включите «Передавать HWID» в Настройках"
+                            } else {
+                                "Достигнут лимит устройств (HWID) по подписке"
+                            }
+                            throw HwidLimitException(msg)
+                        }
+                        error("HTTP ${resp.code}")
+                    }
 
                     var upload: Long? = null
                     var download: Long? = null
@@ -216,9 +249,12 @@ class SubscriptionFetcher(private val db: PulseDb) {
             }
             if (attempt.isSuccess) return@runCatching attempt.getOrThrow()
             lastErr = attempt.exceptionOrNull()
+            if (lastErr is HwidLimitException) throw lastErr
         }
         throw (lastErr ?: IllegalStateException("Не удалось загрузить подписку"))
     }
+
+    private class HwidLimitException(message: String) : IllegalStateException(message)
 
     private fun itOrNull(s: String) = s
 

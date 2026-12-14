@@ -154,6 +154,8 @@ data class AppSettings(
     val clashApiSecret: String = "pulse-android-secret",
     val localProxyPassword: String = "",
     val subAutoUpdateHours: Int = 6,
+    val sendDeviceHwid: Boolean = true,
+    val customHwid: String = "",
     val darkTheme: Boolean = true,
     val accentColor: String = "mono",
     val selectedNodeId: String? = null,
@@ -176,6 +178,9 @@ data class AppSettings(
             mixedPort = safeMixedPort,
             clashApiPort = safeClashPort,
             subAutoUpdateHours = subAutoUpdateHours.coerceIn(0, 720),
+            customHwid = customHwid.trim()
+                .filter { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' || it == '_' || it == '.' }
+                .take(36),
             autoSelect = autoSelect.copy(
                 poolSize = autoSelect.poolSize.coerceIn(5, 50),
                 candidatePoolSize = autoSelect.candidatePoolSize.coerceIn(50, 400),
