@@ -90,6 +90,9 @@ data class ProxyNode(
     val alive: Boolean = false,
     val latencyMs: Int? = null,
     val jitterMs: Int? = null,
+    val p50Ms: Int? = null,
+    val p90Ms: Int? = null,
+    val lossRate: Float = 0f,
     val successRate: Float = 0f,
     val score: Float = 99999f,
     val failStreak: Int = 0,
@@ -100,6 +103,7 @@ data class ProxyNode(
 @Serializable
 data class AutoSelectSettings(
     val poolSize: Int = 35,
+    val candidatePoolSize: Int = 250,
     val testUrl: String = "http://cp.cloudflare.com/generate_204",
     val secondaryTestUrl: String = "http://www.gstatic.com/generate_204",
     val checkIntervalSecs: Int = 30,
@@ -148,13 +152,59 @@ data class AppSettings(
     val mixedPort: Int = 10808,
     val clashApiPort: Int = 19090,
     val clashApiSecret: String = "pulse-android-secret",
+    val localProxyPassword: String = "",
     val subAutoUpdateHours: Int = 6,
     val darkTheme: Boolean = true,
     val accentColor: String = "mono",
     val selectedNodeId: String? = null,
     val autoSelect: AutoSelectSettings = AutoSelectSettings(),
     val routing: RoutingSettings = RoutingSettings()
+) {
+    fun sanitized(): AppSettings {
+        val safeMixedPort = mixedPort.coerceIn(1024, 65535)
+        val safeClashPort = clashApiPort.coerceIn(1024, 65535).let {
+            if (it == safeMixedPort) (if (it < 65535) it + 1 else it - 1) else it
+        }
+        val safeTestUrl = autoSelect.testUrl.trim().takeIf {
+            it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+        } ?: "http://cp.cloudflare.com/generate_204"
+        val safeSecondaryUrl = autoSelect.secondaryTestUrl.trim().takeIf {
+            it.isEmpty() || it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+        } ?: "http://www.gstatic.com/generate_204"
+
+        return copy(
+            mixedPort = safeMixedPort,
+            clashApiPort = safeClashPort,
+            subAutoUpdateHours = subAutoUpdateHours.coerceIn(0, 720),
+            autoSelect = autoSelect.copy(
+                poolSize = autoSelect.poolSize.coerceIn(5, 50),
+                candidatePoolSize = autoSelect.candidatePoolSize.coerceIn(50, 400),
+                testUrl = safeTestUrl,
+                secondaryTestUrl = safeSecondaryUrl,
+                checkIntervalSecs = autoSelect.checkIntervalSecs.coerceIn(10, 300),
+                hysteresisMs = autoSelect.hysteresisMs.coerceIn(10, 2000),
+                hysteresisStreak = autoSelect.hysteresisStreak.coerceIn(1, 10),
+                failoverThreshold = autoSelect.failoverThreshold.coerceIn(1, 10),
+                cooldownMins = autoSelect.cooldownMins.coerceIn(1, 120)
+            )
+        )
+    }
+}
+
+data class LocalProxyConfig(
+    val port: Int,
+    val username: String = "pulse",
+    val password: String = ""
 )
+
+sealed class ConnectError(override val message: String) : Exception(message) {
+    data object NeedsPermission : ConnectError("NEED_VPN_PERMISSION")
+    data object NoNodes : ConnectError("Нет доступных узлов. Добавьте подписки во вкладке «Серверы».")
+    data object NoValidNodes : ConnectError("В пуле нет валидных узлов — обновите подписки")
+    data class CoreMissing(val path: String) : ConnectError("Ядро libsingbox.so не найдено в APK")
+    data class ForegroundNotAllowed(val detail: String? = null) :
+        ConnectError("Android не разрешил запустить VPN-сервис из фона")
+}
 
 data class EngineStatus(
     val state: ConnectionState = ConnectionState.DISCONNECTED,

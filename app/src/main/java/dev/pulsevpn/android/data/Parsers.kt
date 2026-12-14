@@ -1,15 +1,14 @@
 package dev.pulsevpn.android.data
 
-import android.util.Base64
 import dev.pulsevpn.android.model.Protocol
 import dev.pulsevpn.android.model.ProxyNode
 import org.json.JSONArray
 import org.json.JSONObject
 import org.yaml.snakeyaml.Yaml
-import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.MessageDigest
+import java.util.Base64
 
 object Parsers {
 
@@ -19,12 +18,14 @@ object Parsers {
         port: Int,
         cred: String,
         sni: String,
-        extra: String
+        extra: String,
+        subId: String = ""
     ): String {
         val md = MessageDigest.getInstance("SHA-256")
-        val raw = "${protocol.wire}|${server.lowercase()}|$port|$cred|${sni.lowercase()}|$extra"
+        val prefix = if (subId.isNotEmpty()) "$subId|" else ""
+        val raw = "$prefix${protocol.wire}|${server.lowercase()}|$port|$cred|${sni.lowercase()}|$extra"
         val hex = md.digest(raw.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
+            .joinToString("") { "%02x".format(java.util.Locale.US, it) }
         return "n_${hex.take(16)}"
     }
 
@@ -36,8 +37,8 @@ object Parsers {
             3 -> "$cleaned="
             else -> cleaned
         }
-        return runCatching { Base64.decode(padded, Base64.DEFAULT) }
-            .recoverCatching { Base64.decode(padded, Base64.URL_SAFE) }
+        return runCatching { Base64.getDecoder().decode(padded) }
+            .recoverCatching { Base64.getUrlDecoder().decode(padded) }
             .getOrNull()
     }
 
@@ -162,10 +163,71 @@ object Parsers {
         return map
     }
 
+    private data class ParsedUri(
+        val userInfo: String,
+        val host: String,
+        val port: Int,
+        val rawQuery: String?,
+        val rawFragment: String?
+    )
+
+    private fun percentDecodePreservingPlus(raw: String): String {
+        if (!raw.contains('%')) return raw
+        return runCatching { URLDecoder.decode(raw.replace("+", "%2B"), "UTF-8") }.getOrDefault(raw)
+    }
+
+    private fun parseUriLenient(uriStr: String, defaultPort: Int = 443): ParsedUri? {
+        val schemeSep = uriStr.indexOf("://")
+        if (schemeSep <= 0) return null
+        val withoutScheme = uriStr.substring(schemeSep + 3)
+        if (withoutScheme.isEmpty()) return null
+
+        val hashIdx = withoutScheme.indexOf('#')
+        val beforeFrag = if (hashIdx >= 0) withoutScheme.substring(0, hashIdx) else withoutScheme
+        val rawFrag = if (hashIdx >= 0) withoutScheme.substring(hashIdx + 1) else null
+
+        val qIdx = beforeFrag.indexOf('?')
+        val authorityAndPath = if (qIdx >= 0) beforeFrag.substring(0, qIdx) else beforeFrag
+        val rawQuery = if (qIdx >= 0) beforeFrag.substring(qIdx + 1) else null
+
+        val atIdx = authorityAndPath.lastIndexOf('@')
+        if (atIdx <= 0) return null
+        val rawUserInfo = authorityAndPath.substring(0, atIdx)
+        val hostPortRaw = authorityAndPath.substring(atIdx + 1).substringBefore('/').trim()
+        if (hostPortRaw.isEmpty()) return null
+
+        val host: String
+        val port: Int
+        if (hostPortRaw.startsWith("[")) {
+            val close = hostPortRaw.indexOf(']')
+            if (close <= 1) return null
+            host = hostPortRaw.substring(1, close).trim()
+            val afterBracket = hostPortRaw.substring(close + 1)
+            port = when {
+                afterBracket.isEmpty() -> defaultPort
+                afterBracket.startsWith(":") -> afterBracket.substring(1).toIntOrNull() ?: return null
+                else -> return null
+            }
+        } else {
+            val colon = hostPortRaw.lastIndexOf(':')
+            if (colon <= 0) {
+                host = hostPortRaw
+                port = defaultPort
+            } else {
+                host = hostPortRaw.substring(0, colon).trim()
+                port = hostPortRaw.substring(colon + 1).toIntOrNull() ?: return null
+            }
+        }
+
+        if (host.isEmpty() || port !in 1..65535) return null
+        val userInfo = percentDecodePreservingPlus(rawUserInfo)
+        if (userInfo.isEmpty()) return null
+        return ParsedUri(userInfo, host, port, rawQuery, rawFrag)
+    }
+
     private fun decodeFragment(frag: String?, fallback: String): String {
         if (frag.isNullOrBlank()) return fallback
-        return runCatching { URLDecoder.decode(frag, "UTF-8").trim() }.getOrDefault(frag.trim())
-            .ifEmpty { fallback }
+        return percentDecodePreservingPlus(frag).trim().ifEmpty { fallback }
     }
 
     private fun buildTransport(
@@ -225,10 +287,10 @@ object Parsers {
     }
 
     private fun parseVless(uriStr: String, subId: String, subName: String): ProxyNode? {
-        val uri = URI(uriStr)
-        val uuid = uri.userInfo?.takeIf { it.isNotEmpty() } ?: return null
-        val server = uri.host?.trim('[', ']') ?: return null
-        val port = if (uri.port > 0) uri.port else 443
+        val uri = parseUriLenient(uriStr) ?: return null
+        val uuid = uri.userInfo
+        val server = uri.host
+        val port = uri.port
         val name = decodeFragment(uri.rawFragment, "$server:$port")
         val params = parseQuery(uri.rawQuery)
 
@@ -276,7 +338,7 @@ object Parsers {
         }
 
         val trKey = buildTransport(network, params["host"], params["path"], params["servicename"], ob)
-        val id = computeNodeId(Protocol.VLESS, server, port, uuid, sni.orEmpty(), "$security:$network:$trKey")
+        val id = computeNodeId(Protocol.VLESS, server, port, uuid, sni.orEmpty(), "$security:$network:$trKey", subId)
         return ProxyNode(
             id = id,
             subscriptionId = subId,
@@ -291,11 +353,10 @@ object Parsers {
     }
 
     private fun parseHysteria2(uriStr: String, subId: String, subName: String): ProxyNode? {
-        val norm = if (uriStr.startsWith("hy2://")) "hysteria2://${uriStr.removePrefix("hy2://")}" else uriStr
-        val uri = URI(norm)
-        val password = uri.userInfo?.takeIf { it.isNotEmpty() } ?: return null
-        val server = uri.host?.trim('[', ']') ?: return null
-        val port = if (uri.port > 0) uri.port else 443
+        val uri = parseUriLenient(uriStr) ?: return null
+        val password = uri.userInfo
+        val server = uri.host
+        val port = uri.port
         val name = decodeFragment(uri.rawFragment, "$server:$port")
         val params = parseQuery(uri.rawQuery)
 
@@ -335,7 +396,7 @@ object Parsers {
         }
         ob.put("tls", tls)
 
-        val id = computeNodeId(Protocol.HYSTERIA2, server, port, password, sni.orEmpty(), obfs.orEmpty())
+        val id = computeNodeId(Protocol.HYSTERIA2, server, port, password, sni.orEmpty(), obfs.orEmpty(), subId)
         return ProxyNode(
             id = id,
             subscriptionId = subId,
@@ -382,7 +443,7 @@ object Parsers {
         }
 
         val trKey = buildTransport(network, host, path, path, ob)
-        val id = computeNodeId(Protocol.VMESS, server, port, uuid, sni.orEmpty(), "$tlsStr:$network:$trKey")
+        val id = computeNodeId(Protocol.VMESS, server, port, uuid, sni.orEmpty(), "$tlsStr:$network:$trKey", subId)
         return ProxyNode(
             id = id,
             subscriptionId = subId,
@@ -397,10 +458,10 @@ object Parsers {
     }
 
     private fun parseTrojan(uriStr: String, subId: String, subName: String): ProxyNode? {
-        val uri = URI(uriStr)
-        val password = uri.userInfo?.takeIf { it.isNotEmpty() } ?: return null
-        val server = uri.host?.trim('[', ']') ?: return null
-        val port = if (uri.port > 0) uri.port else 443
+        val uri = parseUriLenient(uriStr) ?: return null
+        val password = uri.userInfo
+        val server = uri.host
+        val port = uri.port
         val name = decodeFragment(uri.rawFragment, "$server:$port")
         val params = parseQuery(uri.rawQuery)
 
@@ -424,7 +485,7 @@ object Parsers {
         }
 
         val trKey = buildTransport(network, params["host"], params["path"], params["servicename"], ob)
-        val id = computeNodeId(Protocol.TROJAN, server, port, password, sni.orEmpty(), "$network:$trKey")
+        val id = computeNodeId(Protocol.TROJAN, server, port, password, sni.orEmpty(), "$network:$trKey", subId)
         return ProxyNode(
             id = id,
             subscriptionId = subId,
@@ -500,7 +561,7 @@ object Parsers {
             .put("method", method)
             .put("password", password)
 
-        val id = computeNodeId(Protocol.SHADOWSOCKS, server, port, "$method:$password", "", "")
+        val id = computeNodeId(Protocol.SHADOWSOCKS, server, port, "$method:$password", "", "", subId)
         return ProxyNode(
             id = id,
             subscriptionId = subId,
@@ -515,13 +576,13 @@ object Parsers {
     }
 
     private fun parseTuic(uriStr: String, subId: String, subName: String): ProxyNode? {
-        val uri = URI(uriStr)
-        val userInfo = uri.userInfo?.takeIf { it.isNotEmpty() } ?: return null
+        val uri = parseUriLenient(uriStr) ?: return null
+        val userInfo = uri.userInfo
         val colon = userInfo.indexOf(':')
         val uuid = if (colon > 0) userInfo.substring(0, colon) else userInfo
         val password = if (colon > 0) userInfo.substring(colon + 1) else ""
-        val server = uri.host?.trim('[', ']') ?: return null
-        val port = if (uri.port > 0) uri.port else 443
+        val server = uri.host
+        val port = uri.port
         val name = decodeFragment(uri.rawFragment, "$server:$port")
         val params = parseQuery(uri.rawQuery)
 
@@ -551,7 +612,7 @@ object Parsers {
         }
         ob.put("tls", tls)
 
-        val id = computeNodeId(Protocol.TUIC, server, port, "$uuid:$password", sni, cc)
+        val id = computeNodeId(Protocol.TUIC, server, port, "$uuid:$password", sni, cc, subId)
         return ProxyNode(
             id = id,
             subscriptionId = subId,
@@ -627,7 +688,7 @@ object Parsers {
                 }
                 out.add(
                     ProxyNode(
-                        id = computeNodeId(proto, server, port, cred, sni, tr),
+                        id = computeNodeId(proto, server, port, cred, sni, tr, subId),
                         subscriptionId = subId,
                         subscriptionName = subName,
                         name = name,
@@ -784,7 +845,7 @@ object Parsers {
         }
 
         return ProxyNode(
-            id = computeNodeId(proto, server, port, cred, sniKey, netKey),
+            id = computeNodeId(proto, server, port, cred, sniKey, netKey, subId),
             subscriptionId = subId,
             subscriptionName = subName,
             name = name,
@@ -834,7 +895,7 @@ object Parsers {
                         ob.put("tls", tls)
                     }
                     val tr = clashTransport(p, ob)
-                    ProxyNode(computeNodeId(Protocol.VLESS, server, port, uuid, sni.orEmpty(), tr), subId, subName, name, Protocol.VLESS, server, port, detectCountryCode(name), ob.toString())
+                    ProxyNode(computeNodeId(Protocol.VLESS, server, port, uuid, sni.orEmpty(), tr, subId), subId, subName, name, Protocol.VLESS, server, port, detectCountryCode(name), ob.toString())
                 }
                 "hysteria2" -> {
                     val pw = p["password"]?.toString()?.takeIf { it.isNotEmpty() } ?: continue
@@ -843,7 +904,7 @@ object Parsers {
                     val tls = JSONObject().put("enabled", true).put("server_name", sni ?: server)
                     if (p["skip-cert-verify"] == true) tls.put("insecure", true)
                     ob.put("tls", tls)
-                    ProxyNode(computeNodeId(Protocol.HYSTERIA2, server, port, pw, sni.orEmpty(), ""), subId, subName, name, Protocol.HYSTERIA2, server, port, detectCountryCode(name), ob.toString())
+                    ProxyNode(computeNodeId(Protocol.HYSTERIA2, server, port, pw, sni.orEmpty(), "", subId), subId, subName, name, Protocol.HYSTERIA2, server, port, detectCountryCode(name), ob.toString())
                 }
                 "vmess" -> {
                     val uuid = p["uuid"]?.toString()?.takeIf { it.isNotEmpty() } ?: continue
@@ -857,7 +918,7 @@ object Parsers {
                         ob.put("tls", tls)
                     }
                     val tr = clashTransport(p, ob)
-                    ProxyNode(computeNodeId(Protocol.VMESS, server, port, uuid, sni.orEmpty(), tr), subId, subName, name, Protocol.VMESS, server, port, detectCountryCode(name), ob.toString())
+                    ProxyNode(computeNodeId(Protocol.VMESS, server, port, uuid, sni.orEmpty(), tr, subId), subId, subName, name, Protocol.VMESS, server, port, detectCountryCode(name), ob.toString())
                 }
                 "trojan" -> {
                     val pw = p["password"]?.toString()?.takeIf { it.isNotEmpty() } ?: continue
@@ -867,14 +928,14 @@ object Parsers {
                     if (p["skip-cert-verify"] == true) tls.put("insecure", true)
                     ob.put("tls", tls)
                     val tr = clashTransport(p, ob)
-                    ProxyNode(computeNodeId(Protocol.TROJAN, server, port, pw, sni.orEmpty(), tr), subId, subName, name, Protocol.TROJAN, server, port, detectCountryCode(name), ob.toString())
+                    ProxyNode(computeNodeId(Protocol.TROJAN, server, port, pw, sni.orEmpty(), tr, subId), subId, subName, name, Protocol.TROJAN, server, port, detectCountryCode(name), ob.toString())
                 }
                 "ss", "shadowsocks" -> {
                     val cipher = p["cipher"]?.toString()?.lowercase()?.takeIf { it in validSsMethods } ?: continue
                     val pw = p["password"]?.toString()?.takeIf { it.isNotEmpty() } ?: continue
                     ob.put("type", "shadowsocks").put("server", server).put("server_port", port)
                         .put("method", cipher).put("password", pw)
-                    ProxyNode(computeNodeId(Protocol.SHADOWSOCKS, server, port, "$cipher:$pw", "", ""), subId, subName, name, Protocol.SHADOWSOCKS, server, port, detectCountryCode(name), ob.toString())
+                    ProxyNode(computeNodeId(Protocol.SHADOWSOCKS, server, port, "$cipher:$pw", "", "", subId), subId, subName, name, Protocol.SHADOWSOCKS, server, port, detectCountryCode(name), ob.toString())
                 }
                 "tuic" -> {
                     val uuid = p["uuid"]?.toString()?.takeIf { it.isNotEmpty() } ?: continue
@@ -888,7 +949,7 @@ object Parsers {
                         .put("alpn", JSONArray(listOf("h3")))
                     if (p["skip-cert-verify"] == true) tls.put("insecure", true)
                     ob.put("tls", tls)
-                    ProxyNode(computeNodeId(Protocol.TUIC, server, port, "$uuid:$pw", sni, cc), subId, subName, name, Protocol.TUIC, server, port, detectCountryCode(name), ob.toString())
+                    ProxyNode(computeNodeId(Protocol.TUIC, server, port, "$uuid:$pw", sni, cc, subId), subId, subName, name, Protocol.TUIC, server, port, detectCountryCode(name), ob.toString())
                 }
                 else -> null
             }
@@ -1066,12 +1127,12 @@ object Parsers {
                         ?: tr.optString("host").ifEmpty { null }
                     if (h != null) v.put("host", h)
                 }
-                val b64 = Base64.encodeToString(v.toString().toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+                val b64 = Base64.getEncoder().encodeToString(v.toString().toByteArray(Charsets.UTF_8))
                 "vmess://$b64"
             }
             Protocol.SHADOWSOCKS -> {
                 val creds = "${ob.optString("method")}:${ob.optString("password")}"
-                val b64 = Base64.encodeToString(creds.toByteArray(Charsets.UTF_8), Base64.NO_WRAP or Base64.URL_SAFE)
+                val b64 = Base64.getUrlEncoder().withoutPadding().encodeToString(creds.toByteArray(Charsets.UTF_8))
                 "ss://$b64@$hostFmt:$port#$frag"
             }
             Protocol.TUIC -> {

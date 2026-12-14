@@ -1,5 +1,6 @@
 package dev.pulsevpn.android.service
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
@@ -28,6 +29,7 @@ class PulseTileService : TileService() {
         syncTile()
     }
 
+    @SuppressLint("StartActivityAndCollapseDeprecated")
     override fun onClick() {
         super.onClick()
         val app = application as PulseApp
@@ -73,7 +75,9 @@ class PulseTileService : TileService() {
                 ConnectionState.CONNECTED -> st.activeNode?.name ?: "Подключено"
                 ConnectionState.SCANNING -> "Подбор узла..."
                 ConnectionState.CONNECTING -> "Подключение..."
-                else -> "Отключено"
+                ConnectionState.RECONNECTING -> "Переподключение..."
+                ConnectionState.ERROR -> "Ошибка (Kill Switch)"
+                ConnectionState.DISCONNECTED -> "Отключено"
             }
         }
         tile.updateTile()

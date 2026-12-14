@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PulseVPN</string>
+    <string name="notif_channel_tunnel">PulseVPN Tunnel</string>
+    <string name="notif_connecting">Connecting…</string>
+    <string name="notif_active">PulseVPN active</string>
+    <string name="notif_kill_switch">PulseVPN · Kill Switch active</string>
+    <string name="notif_action_next">Next node</string>
+    <string name="notif_action_stop">Disconnect</string>
+    <string name="export_subs_warning">Warning: the exported file will contain subscription URLs (access tokens) in plain text.</string>
+</resources>

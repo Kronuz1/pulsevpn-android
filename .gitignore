@@ -13,6 +13,7 @@ captures/
 
 # Local machine paths & signing keys
 local.properties
+keystore.properties
 *.jks
 *.keystore
 

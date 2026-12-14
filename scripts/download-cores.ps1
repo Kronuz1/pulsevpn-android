@@ -24,6 +24,12 @@ if (-not (Test-Path $sbTarget)) {
     Copy-Item -Force $bin.FullName $sbTarget
     Remove-Item -Force $tmpTar -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force $tmpExtract -ErrorAction SilentlyContinue
+    $llvmStrip = Get-Command llvm-strip -ErrorAction SilentlyContinue
+    if ($llvmStrip) {
+        & $llvmStrip.Source --strip-all $sbTarget
+    } else {
+        Write-Warning "llvm-strip not found in PATH; libsingbox.so will keep debug symbols."
+    }
     Write-Host "Saved $sbTarget"
 } else {
     Write-Host "libsingbox.so already exists, skipping."

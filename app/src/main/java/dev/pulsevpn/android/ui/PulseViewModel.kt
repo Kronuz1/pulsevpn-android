@@ -12,6 +12,7 @@ import dev.pulsevpn.android.engine.UpdateInfo
 import dev.pulsevpn.android.model.AccentTheme
 import dev.pulsevpn.android.model.AppSettings
 import dev.pulsevpn.android.model.AppTunnelMode
+import dev.pulsevpn.android.model.ConnectError
 import dev.pulsevpn.android.model.InstalledAppInfo
 import dev.pulsevpn.android.model.LiveConnection
 import dev.pulsevpn.android.model.ProxyNode
@@ -243,7 +244,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
             val res = controller.connectAutopilot(nodeId)
             _busyAction.value = null
             res.onFailure { err ->
-                if (err.message == "NEED_VPN_PERMISSION") {
+                if (err is ConnectError.NeedsPermission || err.message == "NEED_VPN_PERMISSION") {
                     onNeedVpnPermission?.invoke(nodeId)
                 } else {
                     showToast(err.message ?: "Ошибка подключения", isError = true)
@@ -263,7 +264,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
             val res = controller.selectNode(nodeId)
             _busyAction.value = null
             res.onFailure { err ->
-                if (err.message == "NEED_VPN_PERMISSION") {
+                if (err is ConnectError.NeedsPermission || err.message == "NEED_VPN_PERMISSION") {
                     onNeedVpnPermission?.invoke(nodeId)
                 } else {
                     showToast(err.message ?: "Ошибка переключения", isError = true)
@@ -440,8 +441,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _busyAction.value = "rulesets"
             val s = db.loadSettings()
-            val port = if (controller.isConnected()) s.mixedPort else null
-            val cnt = RuleSetManager.updateAll(controller.rulesetsDir, s.adblockEnabled, proxyPort = port)
+            val cnt = RuleSetManager.updateAll(controller.rulesetsDir, s.adblockEnabled, proxy = controller.currentLocalProxy(s))
             _busyAction.value = null
             _rulesetStatus.value = RuleSetManager.statusMap(controller.rulesetsDir)
             showToast("Обновлено .srs баз: $cnt")
@@ -502,8 +502,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     fun checkUpdates() {
         viewModelScope.launch {
             _busyAction.value = "update"
-            val port = if (controller.isConnected()) db.loadSettings().mixedPort else null
-            val res = UpdateChecker.checkLatest(port)
+            val res = UpdateChecker.checkLatest(controller.currentLocalProxy())
             _busyAction.value = null
             res.onSuccess { info ->
                 _updateInfo.value = info

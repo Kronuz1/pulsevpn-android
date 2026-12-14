@@ -32,10 +32,10 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,6 +45,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.pulsevpn.android.model.AccentTheme
 import dev.pulsevpn.android.model.ConnectionState
 import dev.pulsevpn.android.ui.PulseViewModel
@@ -64,8 +65,8 @@ class MainActivity : ComponentActivity() {
     private val vm: PulseViewModel by viewModels()
 
     private var pendingVpnNodeId: String? = null
-    private var pendingExportIncludeSubs: Boolean = true
-    private var pendingImportIncludeSubs: Boolean = true
+    private var pendingExportIncludeSubs: Boolean = false
+    private var pendingImportIncludeSubs: Boolean = false
 
     private val vpnConsentLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -158,24 +159,25 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            val settings by vm.settings.collectAsState()
-            val status by vm.engineStatus.collectAsState()
-            val subscriptions by vm.subscriptions.collectAsState()
-            val nodes by vm.nodes.collectAsState()
-            val scanProgress by vm.scanProgress.collectAsState()
-            val multiIp by vm.multiIpCheck.collectAsState()
-            val installedApps by vm.installedApps.collectAsState()
-            val liveConnections by vm.liveConnections.collectAsState()
-            val logs by vm.logs.collectAsState()
-            val rulesetStatus by vm.rulesetStatus.collectAsState()
-            val busyAction by vm.busyAction.collectAsState()
-            val toast by vm.toast.collectAsState()
-            val lastConfigJson by vm.lastConfigJson.collectAsState()
-            val updateInfo by vm.updateInfo.collectAsState()
-            val speedHistory by vm.speedHistory.collectAsState()
+            val settings by vm.settings.collectAsStateWithLifecycle()
+            val status by vm.engineStatus.collectAsStateWithLifecycle()
+            val subscriptions by vm.subscriptions.collectAsStateWithLifecycle()
+            val nodes by vm.nodes.collectAsStateWithLifecycle()
+            val scanProgress by vm.scanProgress.collectAsStateWithLifecycle()
+            val multiIp by vm.multiIpCheck.collectAsStateWithLifecycle()
+            val installedApps by vm.installedApps.collectAsStateWithLifecycle()
+            val liveConnections by vm.liveConnections.collectAsStateWithLifecycle()
+            val logs by vm.logs.collectAsStateWithLifecycle()
+            val rulesetStatus by vm.rulesetStatus.collectAsStateWithLifecycle()
+            val busyAction by vm.busyAction.collectAsStateWithLifecycle()
+            val toast by vm.toast.collectAsStateWithLifecycle()
+            val lastConfigJson by vm.lastConfigJson.collectAsStateWithLifecycle()
+            val updateInfo by vm.updateInfo.collectAsStateWithLifecycle()
+            val speedHistory by vm.speedHistory.collectAsStateWithLifecycle()
 
             val accentTheme = AccentTheme.fromId(settings.accentColor)
-            var selectedTab by remember { mutableStateOf(BottomTab.HOME) }
+            var selectedTab by rememberSaveable { mutableStateOf(BottomTab.HOME) }
+            val tabStateHolder = rememberSaveableStateHolder()
 
             LaunchedEffect(settings.darkTheme) {
                 val style = if (settings.darkTheme) {
@@ -199,103 +201,105 @@ class MainActivity : ComponentActivity() {
                             animationSpec = tween(220),
                             label = "tabCrossfade"
                         ) { tab ->
-                            when (tab) {
-                                BottomTab.HOME -> HomeScreen(
-                                    settings = settings,
-                                    status = status,
-                                    speedHistory = speedHistory,
-                                    subscriptions = subscriptions,
-                                    nodes = nodes,
-                                    scanProgress = scanProgress,
-                                    multiIp = multiIp,
-                                    busyAction = busyAction,
-                                    onConnect = { vm.connect(null) },
-                                    onDisconnect = { vm.disconnect() },
-                                    onSelectNode = { vm.selectNode(it) },
-                                    onSwitchNext = { vm.switchNextBest() },
-                                    onTogglePin = { vm.togglePin(it) },
-                                    onToggleAutoSelect = { enabled ->
-                                        vm.updateSettings(false) { it.copy(autoSelectEnabled = enabled) }
-                                    },
-                                    onToggleSplit = { enabled ->
-                                        vm.updateSettings(true) { it.copy(splitRoutingEnabled = enabled) }
-                                    },
-                                    onToggleAdblock = { enabled ->
-                                        vm.updateSettings(true) { it.copy(adblockEnabled = enabled) }
-                                    },
-                                    onRefreshSubs = { vm.refreshSubscriptions() },
-                                    onScanOrTestPool = { vm.scanAllOrTestPool() },
-                                    onCheckIp = { vm.checkIpNow() },
-                                    onToggleTheme = { vm.toggleDarkTheme() },
-                                    onSelectAccent = { vm.setAccent(it) },
-                                    onCopyToast = { vm.showToast(it) }
-                                )
+                            tabStateHolder.SaveableStateProvider(tab.name) {
+                                when (tab) {
+                                    BottomTab.HOME -> HomeScreen(
+                                        settings = settings,
+                                        status = status,
+                                        speedHistory = speedHistory,
+                                        subscriptions = subscriptions,
+                                        nodes = nodes,
+                                        scanProgress = scanProgress,
+                                        multiIp = multiIp,
+                                        busyAction = busyAction,
+                                        onConnect = { vm.connect(null) },
+                                        onDisconnect = { vm.disconnect() },
+                                        onSelectNode = { vm.selectNode(it) },
+                                        onSwitchNext = { vm.switchNextBest() },
+                                        onTogglePin = { vm.togglePin(it) },
+                                        onToggleAutoSelect = { enabled ->
+                                            vm.updateSettings(false) { it.copy(autoSelectEnabled = enabled) }
+                                        },
+                                        onToggleSplit = { enabled ->
+                                            vm.updateSettings(true) { it.copy(splitRoutingEnabled = enabled) }
+                                        },
+                                        onToggleAdblock = { enabled ->
+                                            vm.updateSettings(true) { it.copy(adblockEnabled = enabled) }
+                                        },
+                                        onRefreshSubs = { vm.refreshSubscriptions() },
+                                        onScanOrTestPool = { vm.scanAllOrTestPool() },
+                                        onCheckIp = { vm.checkIpNow() },
+                                        onToggleTheme = { vm.toggleDarkTheme() },
+                                        onSelectAccent = { vm.setAccent(it) },
+                                        onCopyToast = { vm.showToast(it) }
+                                    )
 
-                                BottomTab.SERVERS -> ServersScreen(
-                                    subscriptions = subscriptions,
-                                    nodes = nodes,
-                                    activeNodeId = status.activeNode?.id,
-                                    scanProgress = scanProgress,
-                                    busyAction = busyAction,
-                                    onAddSubscription = { name, url -> vm.addSubscription(name, url) },
-                                    onAddBulk = { urls -> vm.addSubscriptionsBulk(urls) },
-                                    onImportFromText = { text -> vm.importFromClipboardOrQr(text) },
-                                    onScanQr = { launchQrScanner() },
-                                    onToggleSubscription = { id, en -> vm.toggleSubscription(id, en) },
-                                    onRenameSubscription = { id, name -> vm.renameSubscription(id, name) },
-                                    onScanSubscription = { id -> vm.scanSubscription(id) },
-                                    onDeleteSubscription = { id -> vm.deleteSubscription(id) },
-                                    onRefreshSubscriptions = { ids -> vm.refreshSubscriptions(ids) },
-                                    onScanAll = { vm.scanAllNodes() },
-                                    onCancelScan = { vm.cancelScan() },
-                                    onDeleteDeadNodes = { vm.deleteDeadNodes() },
-                                    onSelectNode = { id -> vm.selectNode(id) },
-                                    onTogglePin = { node -> vm.togglePin(node) },
-                                    onToggleExclude = { node -> vm.toggleExclude(node) },
-                                    onToast = { msg -> vm.showToast(msg) }
-                                )
+                                    BottomTab.SERVERS -> ServersScreen(
+                                        subscriptions = subscriptions,
+                                        nodes = nodes,
+                                        activeNodeId = status.activeNode?.id,
+                                        scanProgress = scanProgress,
+                                        busyAction = busyAction,
+                                        onAddSubscription = { name, url -> vm.addSubscription(name, url) },
+                                        onAddBulk = { urls -> vm.addSubscriptionsBulk(urls) },
+                                        onImportFromText = { text -> vm.importFromClipboardOrQr(text) },
+                                        onScanQr = { launchQrScanner() },
+                                        onToggleSubscription = { id, en -> vm.toggleSubscription(id, en) },
+                                        onRenameSubscription = { id, name -> vm.renameSubscription(id, name) },
+                                        onScanSubscription = { id -> vm.scanSubscription(id) },
+                                        onDeleteSubscription = { id -> vm.deleteSubscription(id) },
+                                        onRefreshSubscriptions = { ids -> vm.refreshSubscriptions(ids) },
+                                        onScanAll = { vm.scanAllNodes() },
+                                        onCancelScan = { vm.cancelScan() },
+                                        onDeleteDeadNodes = { vm.deleteDeadNodes() },
+                                        onSelectNode = { id -> vm.selectNode(id) },
+                                        onTogglePin = { node -> vm.togglePin(node) },
+                                        onToggleExclude = { node -> vm.toggleExclude(node) },
+                                        onToast = { msg -> vm.showToast(msg) }
+                                    )
 
-                                BottomTab.ROUTING -> RoutingScreen(
-                                    settings = settings,
-                                    installedApps = installedApps,
-                                    rulesetStatus = rulesetStatus,
-                                    busyAction = busyAction,
-                                    onSaveSettings = { block -> vm.updateSettings(true, block) },
-                                    onUpdateRulesets = { vm.updateRulesets() },
-                                    onAutoDetectRuApps = { vm.autoDetectRuAppsNow() },
-                                    onToggleAppPackage = { appInfo, checked -> vm.toggleAppTunnelPackage(appInfo, checked) }
-                                )
+                                    BottomTab.ROUTING -> RoutingScreen(
+                                        settings = settings,
+                                        installedApps = installedApps,
+                                        rulesetStatus = rulesetStatus,
+                                        busyAction = busyAction,
+                                        onSaveSettings = { block -> vm.updateSettings(true, block) },
+                                        onUpdateRulesets = { vm.updateRulesets() },
+                                        onAutoDetectRuApps = { vm.autoDetectRuAppsNow() },
+                                        onToggleAppPackage = { appInfo, checked -> vm.toggleAppTunnelPackage(appInfo, checked) }
+                                    )
 
-                                BottomTab.LOGS -> LogsScreen(
-                                    isConnected = status.state == ConnectionState.CONNECTED || status.state == ConnectionState.RECONNECTING,
-                                    connections = liveConnections,
-                                    logs = logs,
-                                    onRefreshConnections = { vm.refreshLiveConnections() },
-                                    onCloseAllConnections = { vm.closeAllConnections() },
-                                    onClearLogs = { vm.controller.clearLogs() },
-                                    onToast = { msg -> vm.showToast(msg) }
-                                )
+                                    BottomTab.LOGS -> LogsScreen(
+                                        isConnected = status.state == ConnectionState.CONNECTED || status.state == ConnectionState.RECONNECTING,
+                                        connections = liveConnections,
+                                        logs = logs,
+                                        onRefreshConnections = { vm.refreshLiveConnections() },
+                                        onCloseAllConnections = { vm.closeAllConnections() },
+                                        onClearLogs = { vm.controller.clearLogs() },
+                                        onToast = { msg -> vm.showToast(msg) }
+                                    )
 
-                                BottomTab.SETTINGS -> SettingsScreen(
-                                    settings = settings,
-                                    lastConfigJson = lastConfigJson,
-                                    updateInfo = updateInfo,
-                                    busyAction = busyAction,
-                                    onUpdateSettings = { reconnect, block -> vm.updateSettings(reconnect, block) },
-                                    onSelectAccent = { vm.setAccent(it) },
-                                    onToggleDarkTheme = { vm.toggleDarkTheme() },
-                                    onResetCooldowns = { vm.resetCooldowns() },
-                                    onExportProfile = { inc ->
-                                        pendingExportIncludeSubs = inc
-                                        exportProfileLauncher.launch("pulsevpn-android-profile.json")
-                                    },
-                                    onImportProfile = { inc ->
-                                        pendingImportIncludeSubs = inc
-                                        importProfileLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
-                                    },
-                                    onCheckUpdates = { vm.checkUpdates() },
-                                    onOpenUrl = { url -> openExternalUrl(url) }
-                                )
+                                    BottomTab.SETTINGS -> SettingsScreen(
+                                        settings = settings,
+                                        lastConfigJson = lastConfigJson,
+                                        updateInfo = updateInfo,
+                                        busyAction = busyAction,
+                                        onUpdateSettings = { reconnect, block -> vm.updateSettings(reconnect, block) },
+                                        onSelectAccent = { vm.setAccent(it) },
+                                        onToggleDarkTheme = { vm.toggleDarkTheme() },
+                                        onResetCooldowns = { vm.resetCooldowns() },
+                                        onExportProfile = { inc ->
+                                            pendingExportIncludeSubs = inc
+                                            exportProfileLauncher.launch("pulsevpn-android-profile.json")
+                                        },
+                                        onImportProfile = { inc ->
+                                            pendingImportIncludeSubs = inc
+                                            importProfileLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                                        },
+                                        onCheckUpdates = { vm.checkUpdates() },
+                                        onOpenUrl = { url -> openExternalUrl(url) }
+                                    )
+                                }
                             }
                         }
 

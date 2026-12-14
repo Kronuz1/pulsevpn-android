@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PulseVPN</string>
+    <string name="notif_channel_tunnel">PulseVPN Туннель</string>
+    <string name="notif_connecting">Подключение…</string>
+    <string name="notif_active">PulseVPN активен</string>
+    <string name="notif_kill_switch">PulseVPN · Kill Switch активен</string>
+    <string name="notif_action_next">Следующий узел</string>
+    <string name="notif_action_stop">Отключить</string>
+    <string name="export_subs_warning">Внимание: файл будет содержать URL подписок (токены доступа) в открытом виде.</string>
+</resources>

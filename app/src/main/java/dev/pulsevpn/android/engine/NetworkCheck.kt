@@ -1,8 +1,10 @@
 package dev.pulsevpn.android.engine
 
 import dev.pulsevpn.android.model.DnsLeakInfo
+import dev.pulsevpn.android.model.LocalProxyConfig
 import dev.pulsevpn.android.model.MultiIpCheckResult
 import dev.pulsevpn.android.model.SiteCheckItem
+import dev.pulsevpn.android.util.SecurityUtils.applyLocalProxy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -10,20 +12,18 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
-import java.net.InetSocketAddress
-import java.net.Proxy
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 object NetworkCheck {
 
-    suspend fun runMultiSiteCheck(mixedPort: Int?): MultiIpCheckResult = withContext(Dispatchers.IO) {
+    suspend fun runMultiSiteCheck(proxy: LocalProxyConfig?): MultiIpCheckResult = withContext(Dispatchers.IO) {
         val builder = OkHttpClient.Builder()
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(7, TimeUnit.SECONDS)
 
-        val viaProxy = if (mixedPort != null) {
-            builder.proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", mixedPort)))
+        val viaProxy = if (proxy != null) {
+            builder.applyLocalProxy(proxy)
             true
         } else {
             false

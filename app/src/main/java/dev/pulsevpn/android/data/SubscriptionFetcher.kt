@@ -1,6 +1,9 @@
 package dev.pulsevpn.android.data
 
+import dev.pulsevpn.android.model.LocalProxyConfig
 import dev.pulsevpn.android.model.Subscription
+import dev.pulsevpn.android.util.SecurityUtils
+import dev.pulsevpn.android.util.SecurityUtils.applyLocalProxy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -8,8 +11,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import java.net.InetSocketAddress
-import java.net.Proxy
 import java.net.URI
 import java.util.concurrent.TimeUnit
 
@@ -29,7 +30,7 @@ data class BulkAddSummary(
 class SubscriptionFetcher(private val db: PulseDb) {
 
     @Volatile
-    var proxyPortProvider: (() -> Int?)? = null
+    var proxyProvider: (() -> LocalProxyConfig?)? = null
 
     private val directClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -38,11 +39,11 @@ class SubscriptionFetcher(private val db: PulseDb) {
         .build()
 
     private fun buildClients(): List<OkHttpClient> {
-        val port = proxyPortProvider?.invoke()
-        return if (port != null) {
+        val proxy = proxyProvider?.invoke()
+        return if (proxy != null) {
             listOf(
                 OkHttpClient.Builder()
-                    .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port)))
+                    .applyLocalProxy(proxy)
                     .connectTimeout(10, TimeUnit.SECONDS)
                     .readTimeout(18, TimeUnit.SECONDS)
                     .followRedirects(true)
@@ -95,7 +96,7 @@ class SubscriptionFetcher(private val db: PulseDb) {
                 if (sub.name == "Автоопределение...") {
                     db.updateSubscriptionMeta(sub.id, name = fallbackHostName(sub.url))
                 }
-                val msg = err.message ?: "Ошибка сети"
+                val msg = SecurityUtils.redactText(err.message ?: "Ошибка сети")
                 db.updateSubscriptionFetchInfo(
                     id = sub.id,
                     lastUpdated = now,
@@ -110,7 +111,7 @@ class SubscriptionFetcher(private val db: PulseDb) {
             }
         }
 
-        val unique = db.listNodes(onlyEnabledSubs = true).size
+        val unique = db.countEnabledNodes()
         SubRefreshSummary(updated, failed, unique, errors)
     }
 
@@ -129,13 +130,16 @@ class SubscriptionFetcher(private val db: PulseDb) {
     }
 
     suspend fun addBulk(urls: List<String>): BulkAddSummary = withContext(Dispatchers.IO) {
+        val existing = db.listSubscriptions()
+            .mapTo(HashSet()) { PulseDb.normalizeSubUrl(it.url) }
         val addedIds = mutableSetOf<String>()
         var skipped = 0
         var failed = 0
         for (raw in urls) {
             val clean = raw.trim()
             if (clean.isEmpty() || clean.startsWith("#")) continue
-            if (db.findSubscriptionByUrl(clean) != null) {
+            val norm = PulseDb.normalizeSubUrl(clean)
+            if (!existing.add(norm)) {
                 skipped++
                 continue
             }

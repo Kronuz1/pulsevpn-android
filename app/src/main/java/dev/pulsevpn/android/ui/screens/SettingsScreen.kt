@@ -73,7 +73,7 @@ fun SettingsScreen(
     val p = LocalPulsePalette.current
     var directDnsText by remember(settings.directDns) { mutableStateOf(settings.directDns) }
     var remoteDnsText by remember(settings.remoteDns) { mutableStateOf(settings.remoteDns) }
-    var includeSubsInProfile by remember { mutableStateOf(true) }
+    var includeSubsInProfile by remember { mutableStateOf(false) }
     var showConfigJson by remember { mutableStateOf(false) }
 
     LazyColumn(
@@ -238,8 +238,8 @@ fun SettingsScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Пауза при выключенном экране", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = p.textPrimary)
-                        Text("Экономит заряд, не пингуя пул в кармане", fontSize = 11.sp, color = p.textSecondary)
+                        Text("Реже проверять пул при выкл. экране", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = p.textPrimary)
+                        Text("Экономит заряд; активный узел всё равно проверяется каждые 15 с", fontSize = 11.sp, color = p.textSecondary)
                     }
                     GlassToggle(
                         checked = settings.autoSelect.pauseOnScreenOff,
@@ -495,6 +495,15 @@ fun SettingsScreen(
                         modifier = Modifier.weight(1f).padding(end = 10.dp)
                     )
                     GlassToggle(checked = includeSubsInProfile, onCheckedChange = { includeSubsInProfile = it })
+                }
+
+                if (includeSubsInProfile) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Внимание: файл будет содержать URL подписок (токены доступа) в открытом виде.",
+                        fontSize = 11.sp,
+                        color = p.danger
+                    )
                 }
 
                 Spacer(Modifier.height(12.dp))

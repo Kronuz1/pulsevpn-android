@@ -1,0 +1,224 @@
+package dev.pulsevpn.android.engine
+
+import dev.pulsevpn.android.model.AppSettings
+import dev.pulsevpn.android.model.AutoSelectSettings
+import dev.pulsevpn.android.model.Protocol
+import dev.pulsevpn.android.model.ProxyNode
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+class AutoSelectorTest {
+
+    private fun node(
+        id: String,
+        alive: Boolean = true,
+        score: Float = 100f,
+        latencyMs: Int? = 80,
+        p50Ms: Int? = latencyMs,
+        p90Ms: Int? = latencyMs,
+        lossRate: Float = 0f,
+        failStreak: Int = 0,
+        pinned: Boolean = false,
+        cooldownUntil: Long? = null,
+        lastTested: Long? = 1_000L
+    ) = ProxyNode(
+        id = id,
+        subscriptionId = "sub1",
+        subscriptionName = "Sub 1",
+        name = id,
+        protocol = Protocol.VLESS,
+        server = "$id.example.com",
+        port = 443,
+        singboxOutboundJson = "{}",
+        alive = alive,
+        latencyMs = latencyMs,
+        p50Ms = p50Ms,
+        p90Ms = p90Ms,
+        lossRate = lossRate,
+        successRate = 1f - lossRate,
+        score = score,
+        failStreak = failStreak,
+        pinned = pinned,
+        cooldownUntil = cooldownUntil,
+        lastTested = lastTested
+    )
+
+    @Test
+    fun `computeScore is monotonic in latency jitter and failure penalty`() {
+        val fast = AutoSelector.computeScore(40, 2, 1.0f)
+        val slower = AutoSelector.computeScore(120, 2, 1.0f)
+        val jittery = AutoSelector.computeScore(40, 50, 1.0f)
+        val flaky = AutoSelector.computeScore(40, 2, 0.5f)
+        assertTrue(fast < slower)
+        assertTrue(fast < jittery)
+        assertTrue(fast < flaky)
+    }
+
+    @Test
+    fun `score uses p90 tail not minimum of samples`() {
+        val stats = NodeMetricsStore.statsFromSamples("n1", listOf(40, 40, 400), listOf(true, true, true))
+        assertEquals(40, stats.p50)
+        assertEquals(400, stats.p90)
+        assertTrue(NodeMetricsStore.computeScore(stats) > 400f)
+    }
+
+    @Test
+    fun `NodeMetricsStore ring buffer enforces window sizes`() {
+        val store = NodeMetricsStore()
+        repeat(15) { i ->
+            store.record("n1", ok = i % 5 != 0, latencyMs = 50 + i * 5)
+        }
+        val stats = store.getOrFallback(node("n1"))
+        assertEquals(NodeMetricsStore.OUTCOME_WINDOW, stats.attempts)
+        assertTrue(stats.lossRate in 0.19f..0.21f)
+    }
+
+    @Test
+    fun `switches only after full hysteresis streak and respects 180s cooldown`() {
+        val evaluator = SwitchEvaluator()
+        val settings = AppSettings(
+            autoSelectEnabled = true,
+            autoSelect = AutoSelectSettings(hysteresisMs = 150, hysteresisStreak = 2, failoverThreshold = 2)
+        )
+        val active = node("nA", alive = true, score = 300f, latencyMs = 300, p50Ms = 300, p90Ms = 320)
+        val faster = node("nB", alive = true, score = 50f, latencyMs = 50, p50Ms = 50, p90Ms = 60)
+        val pool = listOf(faster, active)
+
+        // Within 180s cooldown -> always Keep
+        assertEquals(
+            AutoSelector.EvalDecision.Keep,
+            evaluator.decideSwitch(settings, active, pool, nowSec = 1000, lastSwitchAtSec = 900)
+        )
+        evaluator.reset()
+
+        // After cooldown: 1st confirmation -> Keep, 2nd confirmation -> Switch (closeConnections = false)
+        assertEquals(
+            AutoSelector.EvalDecision.Keep,
+            evaluator.decideSwitch(settings, active, pool, nowSec = 2000, lastSwitchAtSec = 1000)
+        )
+        val second = evaluator.decideSwitch(settings, active, pool, nowSec = 2030, lastSwitchAtSec = 1000)
+        assertTrue(second is AutoSelector.EvalDecision.Switch)
+        assertFalse((second as AutoSelector.EvalDecision.Switch).closeConnections)
+        assertEquals("nB", second.node.id)
+    }
+
+    @Test
+    fun `UpgradePolicy blocks flap during cooldown, active UDP, worse loss, or single confirmation`() {
+        val active = NodeStats("nA", p50 = 300, p90 = 320, lossRate = 0.0f, attempts = 10)
+        val better = NodeStats("nB", p50 = 50, p90 = 60, lossRate = 0.0f, attempts = 10)
+        val lossy = NodeStats("nC", p50 = 30, p90 = 40, lossRate = 0.15f, attempts = 10)
+
+        assertTrue(UpgradePolicy.shouldUpgrade(active, better, 1100, 1000, false, false, 2) is UpgradeDecision.Keep)
+        assertTrue(UpgradePolicy.shouldUpgrade(active, better, 2000, 1000, false, true, 2) is UpgradeDecision.Defer)
+        assertTrue(UpgradePolicy.shouldUpgrade(active, better, 2000, 1000, false, false, 1) is UpgradeDecision.Keep)
+        assertTrue(UpgradePolicy.shouldUpgrade(active, lossy, 2000, 1000, false, false, 2) is UpgradeDecision.Keep)
+        assertTrue(UpgradePolicy.shouldUpgrade(active, better, 2000, 1000, true, false, 2) is UpgradeDecision.Keep)
+        val ok = UpgradePolicy.shouldUpgrade(active, better, 2000, 1000, false, false, 2)
+        assertTrue(ok is UpgradeDecision.Switch)
+        assertEquals("nB", (ok as UpgradeDecision.Switch).nodeId)
+    }
+
+    @Test
+    fun `failover triggers when active dies and reports PoolExhausted if none alive`() {
+        val evaluator = SwitchEvaluator()
+        val settings = AppSettings(autoSelect = AutoSelectSettings(failoverThreshold = 2))
+        val deadA = node("nA", alive = false, score = 99999f, failStreak = 2)
+        val backupB = node("nB", alive = true, score = 70f)
+
+        val sw = evaluator.decideSwitch(settings, deadA, listOf(backupB, deadA))
+        assertTrue(sw is AutoSelector.EvalDecision.Switch)
+        assertFalse((sw as AutoSelector.EvalDecision.Switch).closeConnections)
+        assertEquals("nB", sw.node.id)
+
+        val deadB = node("nB", alive = false, score = 99999f, failStreak = 2)
+        val exhausted = evaluator.decideSwitch(settings, deadA, listOf(deadA, deadB))
+        assertEquals(AutoSelector.EvalDecision.PoolExhausted, exhausted)
+    }
+
+    @Test
+    fun `pickInstantCandidate works on cold empty-metrics DB and prefers lastGoodNode`() {
+        val settings = AppSettings()
+        val coldNodes = listOf(
+            node("cold1", alive = false, latencyMs = null, lastTested = null),
+            node("cold2", alive = false, latencyMs = null, lastTested = null, pinned = true)
+        )
+        // Cold DB -> picks pinned node immediately with zero network
+        val pickedCold = AutoSelector.pickInstantCandidateFromList(coldNodes, settings, null, nowSec = 5000)
+        assertNotNull(pickedCold)
+        assertEquals("cold2", pickedCold!!.id)
+
+        // With lastGoodNode alive -> prefers lastGoodNode
+        val warmNodes = listOf(
+            node("n1", alive = true, latencyMs = 40, lastTested = 4900),
+            node("n2", alive = true, latencyMs = 60, lastTested = 4900)
+        )
+        val pickedLastGood = AutoSelector.pickInstantCandidateFromList(warmNodes, settings, "n2", nowSec = 5000)
+        assertEquals("n2", pickedLastGood?.id)
+
+        // All nodes in cooldown -> still returns a node (cooldown never blocks instant connect)
+        val allCd = listOf(node("cd1", alive = false, cooldownUntil = 99999))
+        assertEquals("cd1", AutoSelector.pickInstantCandidateFromList(allCd, settings, null, nowSec = 5000)?.id)
+    }
+
+    @Test
+    fun `pickStandby prefers alive non-skipped backup`() {
+        val backups = listOf(
+            node("b1", alive = true),
+            node("b2", alive = true),
+            node("b3", alive = false)
+        )
+        assertEquals("b2", AutoSelector.pickStandby(backups, activeId = "active", skippedIds = setOf("b1"))?.id)
+        assertEquals("b1", AutoSelector.pickStandby(backups, activeId = "active", skippedIds = emptySet())?.id)
+    }
+
+    @Test
+    fun `RollingFileLogger and ProbeRecorder redact URLs and write to disk`() {
+        val dir = File(System.getProperty("java.io.tmpdir"), "pulse-logs-${System.nanoTime()}")
+        try {
+            val logger = RollingFileLogger(dir)
+            logger.append(1000, "info", "test", "fetching https://sub.example.com/api?token=secret123")
+            val tail = logger.readTail()
+            assertFalse(tail.contains("secret123"))
+            assertTrue(tail.contains("token=***"))
+
+            val rec = ProbeRecorder(dir)
+            rec.record("n1", "http://cp.cloudflare.com/generate_204", true, 55, "L0_keepalive")
+            val trace = File(dir, "probe_trace.jsonl").readText()
+            assertTrue(trace.contains("\"n\":\"n1\""))
+            assertTrue(trace.contains("\"ms\":55"))
+            assertTrue(trace.contains("\"l\":\"L0_keepalive\""))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `respects pinned node and manualChoiceActive`() {
+        val evaluator = SwitchEvaluator()
+        val settings = AppSettings(autoSelect = AutoSelectSettings(hysteresisMs = 50, hysteresisStreak = 2))
+        val pinnedA = node("nA", alive = true, score = 500f, latencyMs = 500, p50Ms = 500, p90Ms = 520, pinned = true)
+        val fastB = node("nB", alive = true, score = 30f, latencyMs = 30, p50Ms = 30, p90Ms = 40)
+
+        assertEquals(AutoSelector.EvalDecision.Keep, evaluator.decideSwitch(settings, pinnedA, listOf(fastB, pinnedA)))
+        assertEquals(
+            AutoSelector.EvalDecision.Keep,
+            evaluator.decideSwitch(settings, pinnedA.copy(pinned = false), listOf(fastB, pinnedA.copy(pinned = false)), manualChoiceActive = true)
+        )
+    }
+
+    @Test
+    fun `normalizeProbeUrl converts legacy https generate_204 to http`() {
+        assertEquals(
+            "http://cp.cloudflare.com/generate_204",
+            AutoSelector.normalizeProbeUrl("https://cp.cloudflare.com/generate_204")
+        )
+        assertEquals(
+            "http://www.gstatic.com/generate_204",
+            AutoSelector.normalizeProbeUrl("https://www.gstatic.com/generate_204")
+        )
+    }
+}

@@ -1,6 +1,5 @@
 package dev.pulsevpn.android.engine
 
-import android.util.Base64
 import dev.pulsevpn.android.data.RoutingPresets
 import dev.pulsevpn.android.model.AppSettings
 import dev.pulsevpn.android.model.DnsMode
@@ -9,8 +8,8 @@ import dev.pulsevpn.android.model.RoutingMode
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.net.InetAddress
 import java.net.URI
+import java.util.Base64
 
 object SingBoxConfigGen {
     const val PROXY_GROUP_TAG = "PROXY"
@@ -23,12 +22,17 @@ object SingBoxConfigGen {
         runtimeDir: File
     ): String {
         val outbounds = JSONArray()
-        val validPoolNodes = poolNodes.mapNotNull { node ->
-            val sanitized = runCatching { sanitizeAndValidateOutbound(JSONObject(node.singboxOutboundJson)) }.getOrNull()
-            if (sanitized != null) node to sanitized else null
-        }
+        val validPoolNodes = poolNodes
+            .distinctBy { it.id }
+            .mapNotNull { node ->
+                val sanitized = runCatching { sanitizeAndValidateOutbound(JSONObject(node.singboxOutboundJson)) }.getOrNull()
+                if (sanitized != null) node to sanitized else null
+            }
         val poolTags = validPoolNodes.map { it.first.id }
         val defaultTag = if (activeNodeId in poolTags) activeNodeId else poolTags.firstOrNull() ?: "direct"
+        check(poolTags.isEmpty() || defaultTag in poolTags) {
+            "Invariant violated: defaultTag=$defaultTag is not in selector outbounds"
+        }
 
         if (poolTags.isNotEmpty()) {
             outbounds.put(
@@ -187,14 +191,23 @@ object SingBoxConfigGen {
             .put("final", if (settings.routingMode == RoutingMode.DIRECT) "dns_direct" else "dns_remote")
             .put("strategy", if (settings.blockIpv6Leaks) "ipv4_only" else "prefer_ipv4")
 
-        // Inbounds: mixed (SOCKS5 + HTTP) consumed by hev-socks5-tunnel on 127.0.0.1:mixedPort
-        val inbounds = JSONArray().put(
-            JSONObject()
-                .put("type", "mixed")
-                .put("tag", "mixed-in")
-                .put("listen", "127.0.0.1")
-                .put("listen_port", settings.mixedPort)
-        )
+        // Inbounds: fail-closed authenticated mixed (SOCKS5 + HTTP) on 127.0.0.1:mixedPort
+        val pwd = settings.localProxyPassword.takeIf { it.length >= 16 }
+            ?: error("localProxyPassword не инициализирован — AppSettings должны пройти через PulseDb.loadSettings()")
+        val mixedInbound = JSONObject()
+            .put("type", "mixed")
+            .put("tag", "mixed-in")
+            .put("listen", "127.0.0.1")
+            .put("listen_port", settings.mixedPort)
+            .put(
+                "users",
+                JSONArray().put(
+                    JSONObject()
+                        .put("username", "pulse")
+                        .put("password", pwd)
+                )
+            )
+        val inbounds = JSONArray().put(mixedInbound)
 
         // Route rules
         val routeRules = JSONArray()
@@ -284,7 +297,9 @@ object SingBoxConfigGen {
 
     fun generateScannerConfig(nodes: List<ProxyNode>, clashPort: Int, secret: String): String {
         val outbounds = JSONArray()
+        val seen = HashSet<String>()
         for (node in nodes) {
+            if (!seen.add(node.id)) continue
             runCatching {
                 val ob = sanitizeAndValidateOutbound(JSONObject(node.singboxOutboundJson))
                 if (ob != null) {
@@ -329,7 +344,19 @@ object SingBoxConfigGen {
             .toString()
     }
 
-    fun generateHevTunnelConfig(socksPort: Int): String = """
+    fun generateHevTunnelConfig(
+        socksPort: Int,
+        username: String = "pulse",
+        password: String = ""
+    ): String {
+        val authBlock = if (password.isNotBlank()) {
+            val safeUser = username.replace("'", "''")
+            val safePass = password.replace("'", "''")
+            "\n          username: '$safeUser'\n          password: '$safePass'"
+        } else {
+            ""
+        }
+        return """
         tunnel:
           mtu: 8500
           ipv4: 172.19.0.1
@@ -337,13 +364,14 @@ object SingBoxConfigGen {
         socks5:
           port: $socksPort
           address: 127.0.0.1
-          udp: 'udp'
+          udp: 'udp'$authBlock
         misc:
           task-stack-size: 81920
           connect-timeout: 5000
           read-write-timeout: 60000
           log-level: warn
-    """.trimIndent()
+        """.trimIndent()
+    }
 
     private fun buildDnsServer(tag: String, spec: String, detour: String?): JSONObject {
         val trimmed = spec.trim()
@@ -465,8 +493,8 @@ object SingBoxConfigGen {
             3 -> "$pbk="
             else -> pbk
         }
-        val bytes = runCatching { Base64.decode(padded, Base64.URL_SAFE) }
-            .recoverCatching { Base64.decode(padded, Base64.DEFAULT) }
+        val bytes = runCatching { Base64.getUrlDecoder().decode(padded) }
+            .recoverCatching { Base64.getDecoder().decode(padded) }
             .getOrNull() ?: return false
         return bytes.size == 32
     }
