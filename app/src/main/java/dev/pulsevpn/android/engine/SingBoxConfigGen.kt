@@ -415,17 +415,98 @@ object SingBoxConfigGen {
     }
 
     /**
+     * Normalizes a single port or port-range token into sing-box's strict "start:end" format
+     * (1..65535, start <= end). Returns null for malformed tokens.
+     */
+    fun normalizePortRange(raw: String): String? {
+        val cleaned = raw.trim().replace('-', ':')
+        if (cleaned.isEmpty()) return null
+        if (!cleaned.contains(':')) {
+            val p = cleaned.toIntOrNull() ?: return null
+            return if (p in 1..65535) "$p:$p" else null
+        }
+        val parts = cleaned.split(':')
+        if (parts.size != 2) return null
+        val a = parts[0].trim().toIntOrNull() ?: return null
+        val b = parts[1].trim().toIntOrNull() ?: return null
+        if (a !in 1..65535 || b !in 1..65535) return null
+        return "${minOf(a, b)}:${maxOf(a, b)}"
+    }
+
+    /**
+     * Self-healing helper: if sing-box fails with `initialize outbound[N]: ...`,
+     * removes that single broken outbound from config.json and selector.outbounds
+     * so the remaining candidates still connect seamlessly.
+     */
+    fun removeOutboundAtIndex(configJson: String, badIndex: Int): Pair<String, String>? {
+        val root = runCatching { JSONObject(configJson) }.getOrNull() ?: return null
+        val outbounds = root.optJSONArray("outbounds") ?: return null
+        if (badIndex !in 1 until outbounds.length()) return null
+        val badObj = outbounds.optJSONObject(badIndex) ?: return null
+        val badType = badObj.optString("type").lowercase()
+        if (badType == "selector" || badType == "direct") return null
+        val badTag = badObj.optString("tag").ifEmpty { return null }
+
+        val newOutbounds = JSONArray()
+        for (i in 0 until outbounds.length()) {
+            if (i != badIndex) newOutbounds.put(outbounds.get(i))
+        }
+        val selector = newOutbounds.optJSONObject(0) ?: return null
+        val selList = selector.optJSONArray("outbounds") ?: return null
+        val newSelList = JSONArray()
+        for (i in 0 until selList.length()) {
+            val t = selList.optString(i)
+            if (t.isNotEmpty() && t != badTag) newSelList.put(t)
+        }
+        if (newSelList.length() == 0) return null
+        selector.put("outbounds", newSelList)
+        if (selector.optString("default") == badTag) {
+            selector.put("default", newSelList.getString(0))
+        }
+        root.put("outbounds", newOutbounds)
+        return root.toString(2) to badTag
+    }
+
+    /**
      * Defensive runtime sanitizer & validator for persisted SQLite outbound JSONs:
-     * strips invalid/null VLESS flow, bogus "null" strings, and REJECTS (returns null)
-     * malformed nodes (e.g. invalid Reality public_key != 32 bytes, empty server/uuid/password)
+     * strips invalid/null VLESS flow, normalizes Hysteria2 server_ports ("start:end"),
+     * removes bogus "null" strings, and REJECTS (returns null) malformed nodes
      * so one broken node in a 1500-node subscription can NEVER crash sing-box!
      */
     fun sanitizeAndValidateOutbound(ob: JSONObject): JSONObject? {
         val type = ob.optString("type", "").lowercase()
         val server = ob.optString("server", "").trim()
+        if (server.isEmpty()) return null
+
         val port = ob.optInt("server_port", 0)
-        val hasMultiPorts = ob.optJSONArray("server_ports")?.let { it.length() > 0 } == true
-        if (server.isEmpty() || (port !in 1..65535 && !hasMultiPorts)) return null
+        if (type == "hysteria2" && ob.has("server_ports")) {
+            val rawArr = ob.optJSONArray("server_ports")
+            val validRanges = mutableListOf<String>()
+            if (rawArr != null) {
+                for (i in 0 until rawArr.length()) {
+                    val norm = normalizePortRange(rawArr.optString(i, ""))
+                    if (norm != null) validRanges.add(norm)
+                }
+            }
+            when {
+                validRanges.isEmpty() -> {
+                    ob.remove("server_ports")
+                    if (port !in 1..65535) return null
+                }
+                validRanges.size == 1 && validRanges[0].substringBefore(':') == validRanges[0].substringAfter(':') -> {
+                    val singlePort = validRanges[0].substringBefore(':').toInt()
+                    ob.remove("server_ports")
+                    ob.put("server_port", singlePort)
+                }
+                else -> {
+                    ob.remove("server_port")
+                    ob.put("server_ports", JSONArray(validRanges))
+                }
+            }
+        } else {
+            ob.remove("server_ports")
+            if (port !in 1..65535) return null
+        }
 
         when (type) {
             "vless", "vmess" -> {
@@ -435,6 +516,14 @@ object SingBoxConfigGen {
             "hysteria2", "trojan" -> {
                 val pw = if (ob.isNull("password")) "" else ob.optString("password", "").trim()
                 if (pw.isEmpty() || pw.equals("null", true)) return null
+                if (type == "hysteria2" && ob.has("obfs")) {
+                    val obfsObj = ob.optJSONObject("obfs")
+                    val obfsType = obfsObj?.optString("type", "")?.trim()?.lowercase().orEmpty()
+                    val obfsPw = obfsObj?.optString("password", "")?.trim().orEmpty()
+                    if (obfsType != "salamander" || obfsPw.isEmpty() || obfsPw.equals("null", true)) {
+                        ob.remove("obfs")
+                    }
+                }
             }
             "shadowsocks" -> {
                 val method = if (ob.isNull("method")) "" else ob.optString("method", "").trim()
@@ -444,6 +533,10 @@ object SingBoxConfigGen {
             "tuic" -> {
                 val uuid = if (ob.isNull("uuid")) "" else ob.optString("uuid", "").trim()
                 if (uuid.length < 8) return null
+                val cc = ob.optString("congestion_control", "bbr").trim().lowercase()
+                if (cc !in setOf("cubic", "new_reno", "bbr")) {
+                    ob.put("congestion_control", "bbr")
+                }
             }
             else -> return null
         }

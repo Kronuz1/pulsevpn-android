@@ -44,6 +44,19 @@ class ParsersTest {
     }
 
     @Test
+    fun `parses Hysteria2 single mport without invalid server_ports range`() {
+        val uriSingle = "hysteria2://pass@hy.example.com:443?mport=20000#HY2 Single"
+        val obSingle = JSONObject(Parsers.parseSubscriptionPayload(uriSingle, "sub1", "Sub 1").first().singboxOutboundJson)
+        assertFalse(obSingle.has("server_ports"))
+        assertEquals(20000, obSingle.getInt("server_port"))
+
+        val uriRange = "hysteria2://pass@hy.example.com:443?mport=20000,30000-40000#HY2 Multi"
+        val obRange = JSONObject(Parsers.parseSubscriptionPayload(uriRange, "sub1", "Sub 1").first().singboxOutboundJson)
+        assertEquals("20000:20000", obRange.getJSONArray("server_ports").getString(0))
+        assertEquals("30000:40000", obRange.getJSONArray("server_ports").getString(1))
+    }
+
+    @Test
     fun `parses Trojan with IPv6 host and missing port`() {
         val uri = "trojan://p@ssword@[2001:db8::1]?sni=example.org#🇫🇮 Finland IPv6"
         val nodes = Parsers.parseSubscriptionPayload(uri, "sub1", "Sub 1")

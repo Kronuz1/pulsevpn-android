@@ -367,8 +367,13 @@ object Parsers {
 
         val mport = params["mport"]?.ifEmpty { null } ?: params["ports"]?.ifEmpty { null }
         if (mport != null) {
-            val list = mport.split(',').map { it.trim().replace('-', ':') }.filter { it.isNotEmpty() }
-            if (list.isNotEmpty()) ob.put("server_ports", JSONArray(list)) else ob.put("server_port", port)
+            val list = mport.split(',').mapNotNull { dev.pulsevpn.android.engine.SingBoxConfigGen.normalizePortRange(it) }
+            when {
+                list.isEmpty() -> ob.put("server_port", port)
+                list.size == 1 && list[0].substringBefore(':') == list[0].substringAfter(':') ->
+                    ob.put("server_port", list[0].substringBefore(':').toInt())
+                else -> ob.put("server_ports", JSONArray(list))
+            }
         } else {
             ob.put("server_port", port)
         }

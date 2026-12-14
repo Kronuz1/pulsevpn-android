@@ -170,4 +170,62 @@ class SingBoxConfigGenTest {
         assertTrue("n_42" in memberSet)
         assertTrue(nodes.all { it.id in memberSet })
     }
+
+    @Test
+    fun `sanitizeAndValidateOutbound fixes single-port hysteria2 server_ports and normalizes ranges`() {
+        assertEquals("20000:20000", SingBoxConfigGen.normalizePortRange("20000"))
+        assertEquals("20000:30000", SingBoxConfigGen.normalizePortRange("20000-30000"))
+        assertEquals("20000:30000", SingBoxConfigGen.normalizePortRange("30000:20000"))
+        assertNull(SingBoxConfigGen.normalizePortRange("0"))
+        assertNull(SingBoxConfigGen.normalizePortRange("bad"))
+
+        // Single bare port "20000" in server_ports -> converted to server_port = 20000
+        val singleBad = JSONObject()
+            .put("type", "hysteria2")
+            .put("server", "hy.example.com")
+            .put("password", "secret")
+            .put("server_ports", org.json.JSONArray(listOf("20000")))
+        val fixedSingle = SingBoxConfigGen.sanitizeAndValidateOutbound(singleBad)
+        assertNotNull(fixedSingle)
+        assertTrue(!fixedSingle!!.has("server_ports"))
+        assertEquals(20000, fixedSingle.getInt("server_port"))
+
+        // Mixed single + range -> normalized to start:end and server_port removed
+        val multi = JSONObject()
+            .put("type", "hysteria2")
+            .put("server", "hy.example.com")
+            .put("server_port", 443)
+            .put("password", "secret")
+            .put("server_ports", org.json.JSONArray(listOf("20000", "30000-40000", "invalid")))
+        val fixedMulti = SingBoxConfigGen.sanitizeAndValidateOutbound(multi)
+        assertNotNull(fixedMulti)
+        assertTrue(!fixedMulti!!.has("server_port"))
+        val sp = fixedMulti.getJSONArray("server_ports")
+        assertEquals(2, sp.length())
+        assertEquals("20000:20000", sp.getString(0))
+        assertEquals("30000:40000", sp.getString(1))
+    }
+
+    @Test
+    fun `removeOutboundAtIndex strips failing outbound and updates selector default`() {
+        val tmpDir = File(System.getProperty("java.io.tmpdir"), "pulsevpn-heal-${System.nanoTime()}")
+        val settings = AppSettings(
+            clashApiSecret = "0123456789abcdef0123456789abcdef",
+            localProxyPassword = "abcdef0123456789abcdef0123456789"
+        )
+        val raw = SingBoxConfigGen.generateMainConfig(
+            settings,
+            listOf(sampleNode("n_1"), sampleNode("n_2")),
+            "n_1",
+            tmpDir,
+            tmpDir
+        )
+        val healed = SingBoxConfigGen.removeOutboundAtIndex(raw, 1)
+        assertNotNull(healed)
+        assertEquals("n_1", healed!!.second)
+        val root = JSONObject(healed.first)
+        val sel = root.getJSONArray("outbounds").getJSONObject(0)
+        assertEquals("n_2", sel.getString("default"))
+        assertEquals(1, sel.getJSONArray("outbounds").length())
+    }
 }

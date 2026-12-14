@@ -22,7 +22,9 @@ import dev.pulsevpn.android.BuildConfig
 import dev.pulsevpn.android.MainActivity
 import dev.pulsevpn.android.PulseApp
 import dev.pulsevpn.android.R
+import dev.pulsevpn.android.engine.SingBoxConfigGen
 import dev.pulsevpn.android.model.ConnectionState
+import dev.pulsevpn.android.util.SecurityUtils.writeTextAtomically
 import hev.htproxy.TProxyService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -225,48 +227,81 @@ class PulseVpnService : VpnService() {
             runCatching { oldTun.close() }
         }
 
-        // 3. Start libsingbox.so
-        val proc = runCatching {
-            ProcessBuilder(singboxBin.absolutePath, "run", "-c", configFile.absolutePath)
-                .directory(runtimeDir)
-                .redirectErrorStream(true)
-                .start()
-        }.getOrElse {
-            handleStartupFailure("Не удалось запустить sing-box: ${it.message}", keepKillSwitch = isRestart)
-            return
-        }
-        singboxProcess = proc
+        // 3. Start libsingbox.so (with automatic self-healing if a single outbound fails sing-box init)
+        val api = controller.clashApi
+        val badOutboundRegex = Regex("""initialize outbound\[(\d+)\]""")
+        var proc: Process? = null
+        var ready = false
 
-        // Stream logs from sing-box
-        scope.launch {
-            runCatching {
-                BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
-                    var line = reader.readLine()
-                    while (line != null) {
-                        val lvl = when {
-                            line.contains("ERROR") || line.contains("FATAL") -> "error"
-                            line.contains("WARN") -> "warn"
-                            else -> "info"
+        for (healAttempt in 0 until 6) {
+            if (stoppingByUser) return
+            val startedProc = runCatching {
+                ProcessBuilder(singboxBin.absolutePath, "run", "-c", configFile.absolutePath)
+                    .directory(runtimeDir)
+                    .redirectErrorStream(true)
+                    .start()
+            }.getOrElse {
+                handleStartupFailure("Не удалось запустить sing-box: ${it.message}", keepKillSwitch = isRestart)
+                return
+            }
+            singboxProcess = startedProc
+            val startupLines = java.util.Collections.synchronizedList(mutableListOf<String>())
+
+            // Stream logs from sing-box
+            scope.launch {
+                runCatching {
+                    BufferedReader(InputStreamReader(startedProc.inputStream)).use { reader ->
+                        var line = reader.readLine()
+                        while (line != null) {
+                            if (startupLines.size < 40) startupLines.add(line)
+                            val lvl = when {
+                                line.contains("ERROR") || line.contains("FATAL") -> "error"
+                                line.contains("WARN") -> "warn"
+                                else -> "info"
+                            }
+                            controller.pushLog(lvl, "sing-box", line)
+                            line = reader.readLine()
                         }
-                        controller.pushLog(lvl, "sing-box", line)
-                        line = reader.readLine()
                     }
                 }
             }
-        }
 
-        // Wait up to 3s for Clash API in fast 50ms steps, aborting immediately if sing-box exits
-        val api = controller.clashApi
-        var ready = false
-        for (i in 0 until 60) {
-            if (stoppingByUser || !proc.isAlive) break
-            if (api?.isReady() == true) {
-                ready = true
+            // Wait up to 3s for Clash API in fast 50ms steps, aborting immediately if sing-box exits
+            for (i in 0 until 60) {
+                if (stoppingByUser || !startedProc.isAlive) break
+                if (api?.isReady() == true) {
+                    ready = true
+                    break
+                }
+                delay(50)
+            }
+            if (ready) {
+                proc = startedProc
                 break
             }
-            delay(50)
+
+            // If sing-box died immediately due to a single bad outbound[N], strip it & retry seamlessly!
+            delay(40)
+            runCatching { startedProc.destroyForcibly() }
+            val match = synchronized(startupLines) {
+                startupLines.firstNotNullOfOrNull { badOutboundRegex.find(it) }
+            }
+            val badIdx = match?.groupValues?.getOrNull(1)?.toIntOrNull()
+            if (badIdx != null && healAttempt < 5) {
+                val healed = runCatching {
+                    SingBoxConfigGen.removeOutboundAtIndex(configFile.readText(Charsets.UTF_8), badIdx)
+                }.getOrNull()
+                if (healed != null) {
+                    configFile.writeTextAtomically(healed.first)
+                    controller.activePoolIds = controller.activePoolIds.filter { it != healed.second }
+                    controller.pushLog("warn", "vpn", "Автоисправление конфига: исключён проблемный узел ${healed.second} (#$badIdx)")
+                    continue
+                }
+            }
+            break
         }
-        if (!ready) {
+
+        if (!ready || proc == null) {
             handleStartupFailure("sing-box не ответил по Clash API", keepKillSwitch = isRestart)
             return
         }
