@@ -18,8 +18,8 @@ data class ServiceProbeSpec(
     val id: String,
     val label: String,
     val url: String,
-    val timeoutMs: Int = 3200,
-    val rejectHttpCodes: Set<Int> = setOf(403, 407, 429, 451, 500, 502, 503, 504)
+    val timeoutMs: Int = 2500,
+    val rejectHttpCodes: Set<Int> = setOf(407, 451, 500, 502, 503, 504)
 )
 
 object ServiceChecker {
@@ -30,37 +30,41 @@ object ServiceChecker {
             id = "youtube",
             label = "YouTube",
             url = "https://www.youtube.com/generate_204",
-            timeoutMs = 3000
+            timeoutMs = 2500,
+            rejectHttpCodes = setOf(403, 407, 451, 500, 502, 503, 504)
         ),
         ServiceProbeSpec(
             id = "telegram",
             label = "Telegram",
             url = "https://api.telegram.org/",
-            timeoutMs = 3000
+            timeoutMs = 2500
         ),
         ServiceProbeSpec(
             id = "tiktok",
             label = "TikTok",
-            url = "https://www.tiktok.com/robots.txt",
-            timeoutMs = 3500
+            // Mobile API edge avoids web-WAF 403 challenges on datacenter VPN IPs while testing real TikTok reachability
+            url = "https://www.tiktokv.com/",
+            timeoutMs = 2800
         ),
         ServiceProbeSpec(
             id = "instagram",
             label = "Instagram",
             url = "https://www.instagram.com/favicon.ico",
-            timeoutMs = 3500
+            timeoutMs = 2800
         ),
         ServiceProbeSpec(
             id = "discord",
             label = "Discord",
             url = "https://discord.com/api/v10/gateway",
-            timeoutMs = 3000
+            timeoutMs = 2500,
+            rejectHttpCodes = setOf(403, 407, 451, 500, 502, 503, 504)
         ),
         ServiceProbeSpec(
             id = "ai",
             label = "ChatGPT",
             url = "https://chatgpt.com/robots.txt",
-            timeoutMs = 3500
+            timeoutMs = 2800,
+            rejectHttpCodes = setOf(403, 407, 451, 500, 502, 503, 504)
         )
     )
 
@@ -72,7 +76,7 @@ object ServiceChecker {
 
     internal fun isAcceptableHttpCode(spec: ServiceProbeSpec, code: Int): Boolean {
         if (code in spec.rejectHttpCodes) return false
-        return code in 200..404
+        return code in 200..499
     }
 
     fun getCachedReport(nodeId: String, requiredIds: List<String>, nowSec: Long = System.currentTimeMillis() / 1000): NodeServiceReport? {
@@ -123,7 +127,8 @@ object ServiceChecker {
 
     /**
      * Checks the currently active tunnel node via OkHttp through the authenticated local proxy,
-     * inspecting REAL HTTP status codes (catches 403/451 geo-blocks on TikTok/YouTube/ChatGPT!).
+     * inspecting HTTP status codes (catches geo-blocks 451 / proxy 502 / YouTube/ChatGPT 403
+     * without falsely rejecting datacenter web WAFs on TikTok/Telegram).
      */
     suspend fun checkActiveViaLocalProxy(
         proxy: LocalProxyConfig,
@@ -137,8 +142,8 @@ object ServiceChecker {
         }
         val client = OkHttpClient.Builder()
             .applyLocalProxy(proxy)
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(4, TimeUnit.SECONDS)
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(3, TimeUnit.SECONDS)
             .followRedirects(false)
             .build()
 

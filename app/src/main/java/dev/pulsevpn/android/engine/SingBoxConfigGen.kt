@@ -269,7 +269,7 @@ object SingBoxConfigGen {
         }
 
         val root = JSONObject()
-            .put("log", JSONObject().put("level", "info").put("timestamp", true))
+            .put("log", JSONObject().put("level", "warn").put("timestamp", true))
             .put("dns", dnsConfig)
             .put("inbounds", inbounds)
             .put("outbounds", outbounds)

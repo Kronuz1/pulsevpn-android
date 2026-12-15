@@ -812,8 +812,8 @@ class AutoSelector(
                     return@withContext (winner to sortedAll)
                 }
 
-                // Verify top 5 fastest live candidates in this wave against required services (YouTube/Telegram/TikTok...)
-                val topCandidates = liveWave.sortedBy { it.latencyMs ?: Int.MAX_VALUE }.take(5)
+                // Verify top 3 fastest live candidates in this wave against required services (YouTube/Telegram/TikTok...)
+                val topCandidates = liveWave.sortedBy { it.latencyMs ?: Int.MAX_VALUE }.take(3)
                 val reports = coroutineScope {
                     topCandidates.map { cand ->
                         async {
@@ -833,9 +833,15 @@ class AutoSelector(
                         onLog("info", "selector", "Сервисы ОК ($labels) на ${bestPair.first.name} (${bestPair.second.avgLatencyMs ?: bestPair.first.latencyMs ?: 0} ms)")
                         return@withContext (bestPair.first to sortedAll)
                     }
+                    // If a candidate passed >= 2 services (or majority), use it immediately rather than stalling 15s on more waves!
+                    val majorityOk = bestPair.second.passedCount * 2 >= bestPair.second.results.size && bestPair.second.passedCount > 0
                     val curBest = bestPartialWinner
                     if (curBest == null || bestPair.second.passedCount > curBest.second.passedCount) {
                         bestPartialWinner = bestPair
+                    }
+                    if (majorityOk) {
+                        onLog("info", "selector", "Выбрана живая нода ${bestPair.first.name} (${bestPair.second.passedCount}/${bestPair.second.results.size} сервисов)")
+                        return@withContext (bestPair.first to sortedAll)
                     }
                 }
             }

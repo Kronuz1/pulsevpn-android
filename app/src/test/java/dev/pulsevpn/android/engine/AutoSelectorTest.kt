@@ -241,7 +241,7 @@ class AutoSelectorTest {
     }
 
     @Test
-    fun `ServiceChecker prefers allOk node over faster partial node and rejects 403 or 451`() {
+    fun `ServiceChecker prefers allOk node, rejects YouTube 403 and geo-block 451, and tolerates TikTok WAF 403`() {
         val specs = ServiceChecker.resolveSpecs(listOf("youtube", "telegram", "tiktok", "unknown"))
         assertEquals(3, specs.size)
         val ytSpec = specs.first { it.id == "youtube" }
@@ -251,12 +251,21 @@ class AutoSelectorTest {
         assertFalse(ServiceChecker.isAcceptableHttpCode(ytSpec, 451))
         assertFalse(ServiceChecker.isAcceptableHttpCode(ytSpec, 502))
 
+        val ttSpec = specs.first { it.id == "tiktok" }
+        assertTrue(ttSpec.url.contains("tiktokv.com"))
+        assertTrue(ServiceChecker.isAcceptableHttpCode(ttSpec, 200))
+        assertTrue(ServiceChecker.isAcceptableHttpCode(ttSpec, 403))
+        assertTrue(ServiceChecker.isAcceptableHttpCode(ttSpec, 404))
+        assertFalse(ServiceChecker.isAcceptableHttpCode(ttSpec, 451))
+        assertFalse(ServiceChecker.isAcceptableHttpCode(ttSpec, 502))
+        assertFalse(ServiceChecker.isAcceptableHttpCode(ttSpec, 503))
+
         val fastPartial = dev.pulsevpn.android.model.NodeServiceReport(
             nodeId = "fast_blocked_tiktok",
             results = listOf(
                 dev.pulsevpn.android.model.ServiceProbeResult("youtube", "YouTube", true, 30),
                 dev.pulsevpn.android.model.ServiceProbeResult("telegram", "Telegram", true, 25),
-                dev.pulsevpn.android.model.ServiceProbeResult("tiktok", "TikTok", false, null, 403)
+                dev.pulsevpn.android.model.ServiceProbeResult("tiktok", "TikTok", false, null, 451)
             ),
             checkedAtSec = 1000
         )
