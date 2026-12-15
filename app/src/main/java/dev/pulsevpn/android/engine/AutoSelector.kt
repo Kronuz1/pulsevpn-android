@@ -131,6 +131,8 @@ class AutoSelector(
 
     @Volatile private var cancelScanRequested = false
     @Volatile private var activeScannerProc: Process? = null
+    private val scanDispatcher = Dispatchers.IO.limitedParallelism(32)
+    private val bgScanDispatcher = Dispatchers.IO.limitedParallelism(12)
 
     fun cancelScan() {
         cancelScanRequested = true
@@ -143,8 +145,10 @@ class AutoSelector(
 
     companion object {
         private const val BATCH_SIZE = 160
-        private const val CONCURRENT_PROBES = 48
-        private const val TCP_PREFILTER_CONCURRENCY = 96
+        private const val CONCURRENT_PROBES = 24
+        private const val BG_CONCURRENT_PROBES = 10
+        private const val TCP_PREFILTER_CONCURRENCY = 32
+        private const val BG_TCP_PREFILTER_CONCURRENCY = 12
         private const val TCP_PREFILTER_TIMEOUT_MS = 1200
 
         fun computeScore(latencyMs: Int, jitterMs: Int, successRate: Float): Float {
@@ -434,8 +438,9 @@ class AutoSelector(
     suspend fun scanAllNodes(
         settings: AppSettings,
         onlySubId: String? = null,
+        backgroundLimit: Int? = null,
         onQuickReady: (suspend () -> Unit)? = null
-    ): ScanProgress = withContext(Dispatchers.IO) {
+    ): ScanProgress = withContext(if (backgroundLimit != null) bgScanDispatcher else scanDispatcher) {
         scanMutex.withLock {
             cancelScanRequested = false
             if (!singboxBin.exists()) {
@@ -444,9 +449,31 @@ class AutoSelector(
                 return@withContext p
             }
 
-            val targets = db.listNodes(onlyEnabledSubs = onlySubId == null).filter { n ->
+            val allEligible = db.listNodes(onlyEnabledSubs = onlySubId == null).filter { n ->
                 if (onlySubId != null && n.subscriptionId != onlySubId) return@filter false
                 !Parsers.isExcludedOrInfoNode(n, settings.autoSelect.excludedKeywords, settings.autoSelect.excludedCountries)
+            }
+            val targets = if (backgroundLimit != null && allEligible.size > backgroundLimit) {
+                // In background mode, sample evenly across subscriptions (preferring alive or least-recently tested)
+                val bySub = allEligible
+                    .sortedWith(compareByDescending<ProxyNode> { it.alive }.thenBy { it.lastTested ?: 0L })
+                    .groupBy { it.subscriptionId }
+                    .values
+                    .map { ArrayDeque(it) }
+                val sampled = ArrayList<ProxyNode>(backgroundLimit)
+                var added = true
+                while (added && sampled.size < backgroundLimit) {
+                    added = false
+                    for (q in bySub) {
+                        if (q.isNotEmpty() && sampled.size < backgroundLimit) {
+                            sampled.add(q.removeFirst())
+                            added = true
+                        }
+                    }
+                }
+                sampled
+            } else {
+                allEligible
             }
             val totalAll = targets.size
             if (totalAll == 0) {
@@ -455,6 +482,8 @@ class AutoSelector(
                 return@withContext p
             }
 
+            val tcpLimit = if (backgroundLimit != null) BG_TCP_PREFILTER_CONCURRENCY else TCP_PREFILTER_CONCURRENCY
+            val probeLimit = if (backgroundLimit != null) BG_CONCURRENT_PROBES else CONCURRENT_PROBES
             val now = System.currentTimeMillis() / 1000
             val cooldownSecs = settings.autoSelect.cooldownMins * 60L
             var candidates: List<ProxyNode> = targets
@@ -467,7 +496,7 @@ class AutoSelector(
                 _scanProgress.value = ScanProgress(true, "Быстрый TCP-фильтр $totalAll узлов...", 0, totalAll, 0)
                 onLog("info", "selector", "Фаза 1: быстрый TCP-фильтр ${tcpNodes.size} узлов (+${udpNodes.size} UDP)")
 
-                val tcpSem = Semaphore(TCP_PREFILTER_CONCURRENCY)
+                val tcpSem = Semaphore(tcpLimit)
                 val tcpDone = AtomicInteger(0)
                 val tcpAlive = AtomicInteger(0)
 
@@ -593,7 +622,7 @@ class AutoSelector(
                             }
 
                             if (ready && !cancelScanRequested) {
-                                val sem = Semaphore(CONCURRENT_PROBES)
+                                val sem = Semaphore(probeLimit)
                                 val ts = System.currentTimeMillis() / 1000
                                 val probeUrl = normalizeProbeUrl(settings.autoSelect.testUrl)
                                 val updates = coroutineScope {
@@ -836,7 +865,11 @@ class AutoSelector(
                     // If a candidate passed >= 2 services (or majority), use it immediately rather than stalling 15s on more waves!
                     val majorityOk = bestPair.second.passedCount * 2 >= bestPair.second.results.size && bestPair.second.passedCount > 0
                     val curBest = bestPartialWinner
-                    if (curBest == null || bestPair.second.passedCount > curBest.second.passedCount) {
+                    val candBetter = curBest == null ||
+                        bestPair.second.passedCount > curBest.second.passedCount ||
+                        (bestPair.second.passedCount == curBest.second.passedCount &&
+                            (bestPair.first.latencyMs ?: Int.MAX_VALUE) < (curBest.first.latencyMs ?: Int.MAX_VALUE))
+                    if (candBetter) {
                         bestPartialWinner = bestPair
                     }
                     if (majorityOk) {
@@ -850,7 +883,11 @@ class AutoSelector(
         val sortedAll = updatedMap.values.sortedWith(compareByDescending<ProxyNode> { it.alive }.thenBy { it.score })
         if (bestPartialWinner != null) {
             val (n, rep) = bestPartialWinner!!
-            onLog("warn", "selector", "Частичное совпадение сервисов (${rep.passedCount}/${rep.results.size}) на ${n.name}")
+            if (rep.passedCount > 0) {
+                onLog("warn", "selector", "Частичное совпадение сервисов (${rep.passedCount}/${rep.results.size}) на ${n.name}")
+            } else {
+                onLog("warn", "selector", "Живая нода без ответа сервисов (0/${rep.results.size}) на ${n.name}")
+            }
             return@withContext (n to sortedAll)
         }
         null to sortedAll

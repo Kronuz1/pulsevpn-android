@@ -90,6 +90,14 @@ object SecurityUtils {
         proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxy.port)))
         if (proxy.password.isNotEmpty()) {
             val credential = Credentials.basic(proxy.username, proxy.password)
+            // Preemptively attach Proxy-Authorization on plain HTTP requests to skip 407 round-trips
+            addInterceptor { chain ->
+                val req = chain.request()
+                val next = if (!req.isHttps && req.header("Proxy-Authorization") == null) {
+                    req.newBuilder().header("Proxy-Authorization", credential).build()
+                } else req
+                chain.proceed(next)
+            }
             proxyAuthenticator(Authenticator { _, response ->
                 if (response.request.header("Proxy-Authorization") != null) {
                     null

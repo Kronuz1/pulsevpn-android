@@ -105,6 +105,7 @@ class VpnEngineController(
     private var connectingTimeoutJob: Job? = null
     private var ipCheckJob: Job? = null
     private var serviceCheckJob: Job? = null
+    private var housekeepingJob: Job? = null
     private var bgMaintenanceJob: Job? = null
     @Volatile private var lastBgScanAtSec: Long = 0L
     @Volatile private var lastBgSubRefreshAtSec: Long = 0L
@@ -148,7 +149,7 @@ class VpnEngineController(
             val freshAlive = db.countFreshAliveNodes(now - 30 * 60)
             if (freshAlive < 5) {
                 pushLog("info", "selector", "Фоновый прогрев пула при запуске...")
-                selector.scanAllNodes(settings)
+                selector.scanAllNodes(settings, backgroundLimit = 200)
             }
         }
     }
@@ -179,6 +180,15 @@ class VpnEngineController(
             val err = ConnectError.CoreMissing(singboxBin.absolutePath)
             setError(err.message)
             return Result.failure(err)
+        }
+
+        // Stop any prior background warm-up scan so startup failover has 100% network & IO priority
+        housekeepingJob?.cancel()
+        housekeepingJob = null
+        bgMaintenanceJob?.cancel()
+        bgMaintenanceJob = null
+        if (selector.scanProgress.value.running) {
+            selector.cancelScan()
         }
 
         var settings = db.loadSettings()
@@ -308,8 +318,11 @@ class VpnEngineController(
     }
 
     private fun launchPostConnectHousekeeping(settings: AppSettings) {
-        scope.launch {
-            delay(1500)
+        housekeepingJob?.cancel()
+        housekeepingJob = scope.launch {
+            // Give startup failover + first user connections 5s of uninterrupted priority
+            delay(5_000)
+            if (!isConnected()) return@launch
             // 1. Refresh stale/empty subscriptions in background (never blocks connect)
             if (settings.subAutoUpdateHours > 0) {
                 val now = System.currentTimeMillis() / 1000
@@ -334,15 +347,18 @@ class VpnEngineController(
                     )
                 }
             }
-            // 3. Cold DB warm scan in background (strictly non-blocking; upgrades happen via hotSwitchNode)
+            // 3. Cold DB warm scan in background: wait 20s more so initial failover settles completely,
+            //    and run with bounded concurrency + 250-node cap so LTE and Dispatchers.IO are NEVER starved!
+            delay(20_000)
+            if (!isConnected() || failoverMutex.isLocked) return@launch
             val now = System.currentTimeMillis() / 1000
             val freshAlive = db.countFreshAliveNodes(now - 45 * 60)
             if (settings.autoSelectEnabled && freshAlive < 5 && !selector.scanProgress.value.running) {
                 lastBgScanAtSec = now
                 bgMaintenanceJob?.cancel()
                 bgMaintenanceJob = scope.launch {
-                    pushLog("info", "selector", "Фоновый прогрев метрик узлов (без прерывания туннеля)...")
-                    runCatching { selector.scanAllNodes(db.loadSettings()) }
+                    pushLog("info", "selector", "Лёгкий фоновый прогрев узлов (до 250, без прерывания туннеля)...")
+                    runCatching { selector.scanAllNodes(db.loadSettings(), backgroundLimit = 250) }
                     if (isConnected() && !manualChoiceActive) {
                         hotSwitchToBestCandidateIfNeeded("фоновый прогрев")
                     }
@@ -358,6 +374,11 @@ class VpnEngineController(
         keepAliveJob = null
         monitorJob?.cancel()
         monitorJob = null
+        housekeepingJob?.cancel()
+        housekeepingJob = null
+        bgMaintenanceJob?.cancel()
+        bgMaintenanceJob = null
+        if (selector.scanProgress.value.running) selector.cancelScan()
         val intent = Intent(context, PulseVpnService::class.java).apply {
             action = PulseVpnService.ACTION_STOP
         }
@@ -410,6 +431,10 @@ class VpnEngineController(
         keepAliveJob = null
         monitorJob?.cancel()
         monitorJob = null
+        housekeepingJob?.cancel()
+        housekeepingJob = null
+        bgMaintenanceJob?.cancel()
+        bgMaintenanceJob = null
         clashApi = null
         manualChoiceActive = false
         selector.resetSwitchStreak()
@@ -487,34 +512,60 @@ class VpnEngineController(
     }
 
     suspend fun switchToNextBest(): Result<ProxyNode> = withContext(Dispatchers.IO) {
-        val curId = _status.value.activeNode?.id
-        val allPoolNodes = db.getNodesByIds(activePoolIds)
-            .filter { !it.excluded }
-            .sortedWith(compareByDescending<ProxyNode> { it.alive }.thenBy { it.score })
+        failoverMutex.withLock {
+            val curId = _status.value.activeNode?.id
+            if (curId != null) {
+                synchronized(skippedNodeIds) { skippedNodeIds.add(curId) }
+            }
 
-        if (allPoolNodes.size <= 1) {
-            return@withContext Result.failure(IllegalStateException("Нет запасных узлов в пуле"))
+            val api = clashApi
+            if (api != null && curId != null && activePoolIds.size > 1) {
+                val settings = db.loadSettings()
+                val skippedSnap = synchronized(skippedNodeIds) { skippedNodeIds.toSet() }
+                val (winner, updatedPool) = selector.findVerifiedStandby(
+                    settings = settings,
+                    api = api,
+                    poolIds = activePoolIds,
+                    failedActiveId = curId,
+                    preferredBackups = _status.value.backupNodes,
+                    skippedIds = skippedSnap
+                )
+                if (updatedPool.isNotEmpty()) {
+                    refreshPoolSummary(updatedPool)
+                }
+                if (winner != null) {
+                    hotSwitchNode(winner, closeConnections = true).onFailure { return@withContext Result.failure(it) }
+                    return@withContext Result.success(winner)
+                }
+            }
+
+            val allPoolNodes = db.getNodesByIds(activePoolIds)
+                .filter { !it.excluded }
+                .sortedWith(compareByDescending<ProxyNode> { it.alive }.thenBy { it.score })
+
+            if (allPoolNodes.size <= 1) {
+                return@withContext Result.failure(IllegalStateException("Нет запасных узлов в пуле"))
+            }
+
+            val next = synchronized(skippedNodeIds) {
+                val unvisitedAlive = allPoolNodes.filter { it.id != curId && it.alive && it.id !in skippedNodeIds }
+                val unvisitedAny = if (unvisitedAlive.isNotEmpty()) unvisitedAlive else {
+                    allPoolNodes.filter { it.id != curId && it.id !in skippedNodeIds }
+                }
+                if (unvisitedAny.isNotEmpty()) {
+                    unvisitedAny.first()
+                } else {
+                    skippedNodeIds.clear()
+                    if (curId != null) skippedNodeIds.add(curId)
+                    allPoolNodes.firstOrNull { it.id != curId && it.alive }
+                        ?: allPoolNodes.firstOrNull { it.id != curId }
+                }
+            } ?: return@withContext Result.failure(IllegalStateException("Нет запасных узлов в пуле"))
+
+            // Skipping to next best keeps autopilot enabled (skippedNodeIds prevents jumping back to the old node)
+            hotSwitchNode(next, closeConnections = true).onFailure { return@withContext Result.failure(it) }
+            Result.success(next)
         }
-
-        val next = synchronized(skippedNodeIds) {
-            if (curId != null) skippedNodeIds.add(curId)
-            val unvisitedAlive = allPoolNodes.filter { it.id != curId && it.alive && it.id !in skippedNodeIds }
-            val unvisitedAny = if (unvisitedAlive.isNotEmpty()) unvisitedAlive else {
-                allPoolNodes.filter { it.id != curId && it.id !in skippedNodeIds }
-            }
-            if (unvisitedAny.isNotEmpty()) {
-                unvisitedAny.first()
-            } else {
-                skippedNodeIds.clear()
-                if (curId != null) skippedNodeIds.add(curId)
-                allPoolNodes.firstOrNull { it.id != curId && it.alive }
-                    ?: allPoolNodes.firstOrNull { it.id != curId }
-            }
-        } ?: return@withContext Result.failure(IllegalStateException("Нет запасных узлов в пуле"))
-
-        // Skipping to next best keeps autopilot enabled (skippedNodeIds prevents jumping back to the old node)
-        hotSwitchNode(next, closeConnections = true).onFailure { return@withContext Result.failure(it) }
-        Result.success(next)
     }
 
     suspend fun testActivePoolNow() {
@@ -955,8 +1006,8 @@ class VpnEngineController(
                     val reason = if (lowPool) "в пуле осталось мало живых ($aliveInPool)" else "плановое освежение базы"
                     bgMaintenanceJob?.cancel()
                     bgMaintenanceJob = scope.launch {
-                        pushLog("info", "selector", "Автопилот 24/7: фоновый скан мимо VPN ($reason)...")
-                        val scanRes = runCatching { selector.scanAllNodes(db.loadSettings()) }.getOrNull()
+                        pushLog("info", "selector", "Автопилот 24/7: лёгкий фоновый скан ($reason)...")
+                        val scanRes = runCatching { selector.scanAllNodes(db.loadSettings(), backgroundLimit = 300) }.getOrNull()
                         if (scanRes != null && isConnected() && !manualChoiceActive) {
                             val freshNow = db.getNodesByIds(activePoolIds).count { it.alive && !it.excluded }
                             if (freshNow <= 2 && scanRes.aliveFound >= 1) {

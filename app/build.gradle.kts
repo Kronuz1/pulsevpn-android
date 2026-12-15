@@ -31,8 +31,8 @@ android {
         applicationId = "dev.pulsevpn.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 15
-        versionName = "1.5.4"
+        versionCode = 16
+        versionName = "1.5.5"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

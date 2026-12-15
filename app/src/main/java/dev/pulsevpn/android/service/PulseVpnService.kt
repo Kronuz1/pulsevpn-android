@@ -254,12 +254,17 @@ class PulseVpnService : VpnService() {
                         var line = reader.readLine()
                         while (line != null) {
                             if (startupLines.size < 40) startupLines.add(line)
-                            val lvl = when {
-                                line.contains("ERROR") || line.contains("FATAL") -> "error"
-                                line.contains("WARN") -> "warn"
-                                else -> "info"
+                            // Suppress normal RFC 7235 407 challenge probe from local OkHttp proxyAuthenticator
+                            val isLocal407Challenge = line.contains("from 127.0.0.1:") &&
+                                line.contains("no Proxy-Authorization header")
+                            if (!isLocal407Challenge) {
+                                val lvl = when {
+                                    line.contains("ERROR") || line.contains("FATAL") -> "error"
+                                    line.contains("WARN") -> "warn"
+                                    else -> "info"
+                                }
+                                controller.pushLog(lvl, "sing-box", line)
                             }
-                            controller.pushLog(lvl, "sing-box", line)
                             line = reader.readLine()
                         }
                     }
