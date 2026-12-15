@@ -62,6 +62,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     val engineStatus = controller.status
     val scanProgress = controller.selector.scanProgress
     val multiIpCheck = controller.multiIpCheck
+    val serviceReport = controller.serviceReport
     val logs = controller.logs
     val lastConfigJson = controller.lastConfigJson
     val speedHistory = controller.speedHistory

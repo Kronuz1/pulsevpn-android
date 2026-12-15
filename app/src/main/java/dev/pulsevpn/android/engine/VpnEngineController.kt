@@ -18,6 +18,7 @@ import dev.pulsevpn.android.model.LiveConnection
 import dev.pulsevpn.android.model.LocalProxyConfig
 import dev.pulsevpn.android.model.LogEntry
 import dev.pulsevpn.android.model.MultiIpCheckResult
+import dev.pulsevpn.android.model.NodeServiceReport
 import dev.pulsevpn.android.model.ProxyNode
 import dev.pulsevpn.android.service.PulseTileService
 import dev.pulsevpn.android.service.PulseVpnService
@@ -76,6 +77,9 @@ class VpnEngineController(
     private val _multiIpCheck = MutableStateFlow<MultiIpCheckResult?>(null)
     val multiIpCheck: StateFlow<MultiIpCheckResult?> = _multiIpCheck
 
+    private val _serviceReport = MutableStateFlow<NodeServiceReport?>(null)
+    val serviceReport: StateFlow<NodeServiceReport?> = _serviceReport
+
     private val _lastConfigJson = MutableStateFlow("")
     val lastConfigJson: StateFlow<String> = _lastConfigJson
 
@@ -99,6 +103,7 @@ class VpnEngineController(
     private var keepAliveJob: Job? = null
     private var connectingTimeoutJob: Job? = null
     private var ipCheckJob: Job? = null
+    private var serviceCheckJob: Job? = null
     private var bgMaintenanceJob: Job? = null
     @Volatile private var lastBgScanAtSec: Long = 0L
     @Volatile private var lastBgSubRefreshAtSec: Long = 0L
@@ -386,6 +391,7 @@ class VpnEngineController(
         monitorJob = null
         clashApi = null
         pushLog("error", "watchdog", reason)
+        _serviceReport.value = null
         _speedHistory.value = emptyList()
         _status.value = _status.value.copy(
             state = ConnectionState.ERROR,
@@ -406,6 +412,8 @@ class VpnEngineController(
         clashApi = null
         manualChoiceActive = false
         selector.resetSwitchStreak()
+        ServiceChecker.invalidate()
+        _serviceReport.value = null
         synchronized(skippedNodeIds) { skippedNodeIds.clear() }
         _speedHistory.value = emptyList()
         _status.value = _status.value.copy(
@@ -472,6 +480,7 @@ class VpnEngineController(
             PulseTileService.requestTileUpdate(context)
             PulseVpnService.notifyUpdate(context)
             triggerAutoIpCheck()
+            triggerAutoServiceCheck()
             Result.success(Unit)
         }
     }
@@ -726,7 +735,7 @@ class VpnEngineController(
             if (lastBgSubRefreshAtSec == 0L) lastBgSubRefreshAtSec = connectedAtSec
 
             // Initial pool probe right after connecting: populates backups AND immediately rescues
-            // if the instant-connect cold node turned out to be dead or very slow!
+            // if the instant-connect cold node is dead, very slow, or fails required services (YouTube/Telegram/TikTok)!
             delay(900)
             runCatching {
                 val initApi = clashApi ?: return@runCatching
@@ -739,13 +748,31 @@ class VpnEngineController(
                     val skippedSnap = synchronized(skippedNodeIds) { skippedNodeIds.toSet() }
                     val bestLive = initPool.firstOrNull { it.id != initActive.id && it.alive && !it.excluded && it.id !in skippedSnap }
                     val activeDeadOrSlow = !initActive.alive || (initActive.latencyMs ?: 9999) >= 800
-                    if (bestLive != null && (activeDeadOrSlow || (initActive.latencyMs ?: 9999) - (bestLive.latencyMs ?: 9999) >= 250)) {
-                        pushLog("info", "selector", "Быстрая оптимизация старта → ${bestLive.name} (${bestLive.latencyMs ?: 0} ms)")
-                        hotSwitchNode(bestLive, closeConnections = !initActive.alive)
+                    val svcReport = if (initActive.alive) verifyActiveServicesNow() else null
+                    val failedServices = svcReport != null && !svcReport.allOk
+                    if (failedServices) {
+                        pushLog("warn", "selector", "На стартовой ноде ${initActive.name} недоступны: ${svcReport!!.failedLabels.joinToString(", ")} — подбираем рабочую...")
+                        performVerifiedFailover(initActive.id, closeConnections = true)
+                    } else if (bestLive != null && (activeDeadOrSlow || (initActive.latencyMs ?: 9999) - (bestLive.latencyMs ?: 9999) >= 250)) {
+                        val servicesEnabled = initSettings.autoSelect.serviceCheckEnabled &&
+                            ServiceChecker.resolveSpecs(initSettings.autoSelect.requiredServices).isNotEmpty()
+                        val candOk = if (servicesEnabled) {
+                            ServiceChecker.checkNodeViaClashApi(initApi, bestLive.id, initSettings.autoSelect.requiredServices).allOk
+                        } else true
+                        if (candOk) {
+                            pushLog("info", "selector", "Быстрая оптимизация старта → ${bestLive.name} (${bestLive.latencyMs ?: 0} ms)")
+                            hotSwitchNode(bestLive, closeConnections = !initActive.alive)
+                        } else if (!initActive.alive) {
+                            performVerifiedFailover(initActive.id, closeConnections = true)
+                        }
                     }
+                } else if (initActive != null && initActive.alive) {
+                    verifyActiveServicesNow()
                 }
             }
 
+            var monitorCycle = 0
+            var consecutiveServiceFails = 0
             while (isConnected()) {
                 val settings = db.loadSettings()
                 val intervalMs = settings.autoSelect.checkIntervalSecs.coerceIn(10, 300) * 1000L
@@ -757,6 +784,7 @@ class VpnEngineController(
 
                 val api = clashApi ?: continue
                 val nowSec = System.currentTimeMillis() / 1000
+                monitorCycle++
 
                 // Two-tier probing: light check (active + top 3 backups) every cycle,
                 // full top-pool check every 5 minutes, if active node is degraded, OR if fewer than 2 backups are alive!
@@ -788,6 +816,10 @@ class VpnEngineController(
                 val active = _status.value.activeNode ?: continue
                 val skippedSnap = synchronized(skippedNodeIds) { skippedNodeIds.toSet() }
                 val activeUdp = hasActiveUdpConnections()
+                val servicesEnabled = settings.autoSelect.serviceCheckEnabled &&
+                    ServiceChecker.resolveSpecs(settings.autoSelect.requiredServices).isNotEmpty()
+
+                var switchedThisCycle = false
                 when (
                     val dec = selector.decideSwitch(
                         settings = settings,
@@ -801,15 +833,52 @@ class VpnEngineController(
                     )
                 ) {
                     is AutoSelector.EvalDecision.Switch -> {
-                        pushLog("info", "selector", dec.reason)
-                        hotSwitchNode(dec.node, dec.closeConnections)
+                        // Before smooth upgrade, verify the faster candidate actually opens required services!
+                        val allowed = if (!dec.closeConnections && servicesEnabled) {
+                            val candReport = ServiceChecker.checkNodeViaClashApi(api, dec.node.id, settings.autoSelect.requiredServices)
+                            if (candReport.allOk) {
+                                true
+                            } else {
+                                pushLog("info", "selector", "Апгрейд на ${dec.node.name} отклонён: не отвечают ${candReport.failedLabels.joinToString(", ")}")
+                                false
+                            }
+                        } else true
+
+                        if (allowed) {
+                            pushLog("info", "selector", dec.reason)
+                            hotSwitchNode(dec.node, dec.closeConnections)
+                            consecutiveServiceFails = 0
+                            switchedThisCycle = true
+                        }
                     }
                     is AutoSelector.EvalDecision.PoolExhausted -> {
                         if (settings.autoSelectEnabled) {
                             rescueExhaustedPoolInPlace(active.id)
+                            consecutiveServiceFails = 0
+                            switchedThisCycle = true
                         }
                     }
                     AutoSelector.EvalDecision.Keep -> {}
+                }
+
+                // Periodic service reachability check on active node (every 2nd cycle ~60s)
+                if (!switchedThisCycle && servicesEnabled && monitorCycle % 2 == 0) {
+                    val rep = verifyActiveServicesNow()
+                    if (rep != null) {
+                        if (rep.allOk) {
+                            consecutiveServiceFails = 0
+                        } else {
+                            consecutiveServiceFails++
+                            val multiFailed = rep.failedLabels.size >= 2
+                            pushLog("warn", "selector", "Сервисы на ${active.name}: не отвечают ${rep.failedLabels.joinToString(", ")} ($consecutiveServiceFails/2)")
+                            if (settings.autoSelectEnabled && !manualChoiceActive && !active.pinned &&
+                                (consecutiveServiceFails >= 2 || multiFailed)
+                            ) {
+                                consecutiveServiceFails = 0
+                                performVerifiedFailover(active.id, closeConnections = true)
+                            }
+                        }
+                    }
                 }
 
                 // === 24/7 Autonomous Self-Healing Maintenance (NEVER restarts TUN!) ===
@@ -878,6 +947,34 @@ class VpnEngineController(
             avgPoolLatencyMs = avg
         )
         PulseVpnService.notifyUpdate(context)
+    }
+
+    fun triggerAutoServiceCheck() {
+        serviceCheckJob?.cancel()
+        serviceCheckJob = scope.launch {
+            delay(800)
+            verifyActiveServicesNow()
+        }
+    }
+
+    suspend fun verifyActiveServicesNow(): NodeServiceReport? {
+        val settings = db.loadSettings()
+        if (!settings.autoSelect.serviceCheckEnabled) {
+            _serviceReport.value = null
+            return null
+        }
+        val required = ServiceChecker.resolveSpecs(settings.autoSelect.requiredServices)
+        if (required.isEmpty()) {
+            _serviceReport.value = null
+            return null
+        }
+        val activeId = _status.value.activeNode?.id ?: return null
+        val proxy = currentLocalProxy(settings) ?: return null
+        val rep = ServiceChecker.checkActiveViaLocalProxy(proxy, activeId, settings.autoSelect.requiredServices)
+        if (_status.value.activeNode?.id == activeId) {
+            _serviceReport.value = rep
+        }
+        return rep
     }
 
     fun triggerAutoIpCheck() {

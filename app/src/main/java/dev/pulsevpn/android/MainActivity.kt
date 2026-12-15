@@ -165,6 +165,7 @@ class MainActivity : ComponentActivity() {
             val nodes by vm.nodes.collectAsStateWithLifecycle()
             val scanProgress by vm.scanProgress.collectAsStateWithLifecycle()
             val multiIp by vm.multiIpCheck.collectAsStateWithLifecycle()
+            val serviceReport by vm.serviceReport.collectAsStateWithLifecycle()
             val installedApps by vm.installedApps.collectAsStateWithLifecycle()
             val liveConnections by vm.liveConnections.collectAsStateWithLifecycle()
             val logs by vm.logs.collectAsStateWithLifecycle()
@@ -211,6 +212,7 @@ class MainActivity : ComponentActivity() {
                                         nodes = nodes,
                                         scanProgress = scanProgress,
                                         multiIp = multiIp,
+                                        serviceReport = serviceReport,
                                         busyAction = busyAction,
                                         onConnect = { vm.connect(null) },
                                         onDisconnect = { vm.disconnect() },

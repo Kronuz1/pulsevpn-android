@@ -764,6 +764,10 @@ class AutoSelector(
         val cooldownSecs = settings.autoSelect.cooldownMins * 60L
         val updatedMap = byId.toMutableMap()
 
+        val checkServices = settings.autoSelect.serviceCheckEnabled &&
+            ServiceChecker.resolveSpecs(settings.autoSelect.requiredServices).isNotEmpty()
+        var bestPartialWinner: Pair<ProxyNode, dev.pulsevpn.android.model.NodeServiceReport>? = null
+
         for (wave in waves) {
             val slice = candidateQueue.subList(wave.first.coerceAtMost(candidateQueue.size), (wave.last + 1).coerceAtMost(candidateQueue.size))
             if (slice.isEmpty()) break
@@ -802,13 +806,47 @@ class AutoSelector(
             db.batchSaveNodeStats(batchUpdates)
 
             if (liveWave.isNotEmpty()) {
-                val winner = liveWave.minByOrNull { it.latencyMs ?: Int.MAX_VALUE }
                 val sortedAll = updatedMap.values.sortedWith(compareByDescending<ProxyNode> { it.alive }.thenBy { it.score })
-                return@withContext (winner to sortedAll)
+                if (!checkServices) {
+                    val winner = liveWave.minByOrNull { it.latencyMs ?: Int.MAX_VALUE }
+                    return@withContext (winner to sortedAll)
+                }
+
+                // Verify top 5 fastest live candidates in this wave against required services (YouTube/Telegram/TikTok...)
+                val topCandidates = liveWave.sortedBy { it.latencyMs ?: Int.MAX_VALUE }.take(5)
+                val reports = coroutineScope {
+                    topCandidates.map { cand ->
+                        async {
+                            cand to ServiceChecker.checkNodeViaClashApi(
+                                api = api,
+                                nodeId = cand.id,
+                                serviceIds = settings.autoSelect.requiredServices
+                            )
+                        }
+                    }.awaitAll()
+                }
+                val bestReport = ServiceChecker.pickBestByServiceReports(reports.map { it.second })
+                val bestPair = reports.firstOrNull { it.first.id == bestReport?.nodeId }
+                if (bestPair != null) {
+                    if (bestPair.second.allOk) {
+                        val labels = bestPair.second.results.joinToString("/") { it.label }
+                        onLog("info", "selector", "Сервисы ОК ($labels) на ${bestPair.first.name} (${bestPair.second.avgLatencyMs ?: bestPair.first.latencyMs ?: 0} ms)")
+                        return@withContext (bestPair.first to sortedAll)
+                    }
+                    val curBest = bestPartialWinner
+                    if (curBest == null || bestPair.second.passedCount > curBest.second.passedCount) {
+                        bestPartialWinner = bestPair
+                    }
+                }
             }
         }
 
         val sortedAll = updatedMap.values.sortedWith(compareByDescending<ProxyNode> { it.alive }.thenBy { it.score })
+        if (bestPartialWinner != null) {
+            val (n, rep) = bestPartialWinner!!
+            onLog("warn", "selector", "Частичное совпадение сервисов (${rep.passedCount}/${rep.results.size}) на ${n.name}")
+            return@withContext (n to sortedAll)
+        }
         null to sortedAll
     }
 

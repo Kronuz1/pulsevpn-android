@@ -112,6 +112,8 @@ data class AutoSelectSettings(
     val failoverThreshold: Int = 2,
     val cooldownMins: Int = 10,
     val pauseOnScreenOff: Boolean = true,
+    val serviceCheckEnabled: Boolean = true,
+    val requiredServices: List<String> = listOf("youtube", "telegram", "tiktok"),
     val preferredCountries: List<String> = emptyList(),
     val excludedCountries: List<String> = emptyList(),
     val excludedKeywords: List<String> = listOf(
@@ -253,6 +255,29 @@ data class DnsLeakInfo(
     val leakSuspected: Boolean = false,
     val error: String? = null
 )
+
+data class ServiceProbeResult(
+    val serviceId: String,
+    val label: String,
+    val ok: Boolean,
+    val latencyMs: Int? = null,
+    val httpCode: Int? = null
+)
+
+data class NodeServiceReport(
+    val nodeId: String,
+    val results: List<ServiceProbeResult>,
+    val checkedAtSec: Long
+) {
+    val allOk: Boolean get() = results.isNotEmpty() && results.all { it.ok }
+    val passedCount: Int get() = results.count { it.ok }
+    val failedLabels: List<String> get() = results.filter { !it.ok }.map { it.label }
+    val avgLatencyMs: Int?
+        get() {
+            val lats = results.filter { it.ok }.mapNotNull { it.latencyMs }
+            return if (lats.isEmpty()) null else lats.sum() / lats.size
+        }
+}
 
 data class MultiIpCheckResult(
     val primaryIp: String? = null,

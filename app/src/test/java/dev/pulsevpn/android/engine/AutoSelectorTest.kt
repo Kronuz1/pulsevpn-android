@@ -239,4 +239,39 @@ class AutoSelectorTest {
             AutoSelector.normalizeProbeUrl("https://www.gstatic.com/generate_204")
         )
     }
+
+    @Test
+    fun `ServiceChecker prefers allOk node over faster partial node and rejects 403 or 451`() {
+        val specs = ServiceChecker.resolveSpecs(listOf("youtube", "telegram", "tiktok", "unknown"))
+        assertEquals(3, specs.size)
+        val ytSpec = specs.first { it.id == "youtube" }
+        assertTrue(ServiceChecker.isAcceptableHttpCode(ytSpec, 204))
+        assertTrue(ServiceChecker.isAcceptableHttpCode(ytSpec, 200))
+        assertFalse(ServiceChecker.isAcceptableHttpCode(ytSpec, 403))
+        assertFalse(ServiceChecker.isAcceptableHttpCode(ytSpec, 451))
+        assertFalse(ServiceChecker.isAcceptableHttpCode(ytSpec, 502))
+
+        val fastPartial = dev.pulsevpn.android.model.NodeServiceReport(
+            nodeId = "fast_blocked_tiktok",
+            results = listOf(
+                dev.pulsevpn.android.model.ServiceProbeResult("youtube", "YouTube", true, 30),
+                dev.pulsevpn.android.model.ServiceProbeResult("telegram", "Telegram", true, 25),
+                dev.pulsevpn.android.model.ServiceProbeResult("tiktok", "TikTok", false, null, 403)
+            ),
+            checkedAtSec = 1000
+        )
+        val slowerAllOk = dev.pulsevpn.android.model.NodeServiceReport(
+            nodeId = "all_services_ok",
+            results = listOf(
+                dev.pulsevpn.android.model.ServiceProbeResult("youtube", "YouTube", true, 90),
+                dev.pulsevpn.android.model.ServiceProbeResult("telegram", "Telegram", true, 80),
+                dev.pulsevpn.android.model.ServiceProbeResult("tiktok", "TikTok", true, 110)
+            ),
+            checkedAtSec = 1000
+        )
+        val winner = ServiceChecker.pickBestByServiceReports(listOf(fastPartial, slowerAllOk))
+        assertEquals("all_services_ok", winner?.nodeId)
+        assertTrue(winner!!.allOk)
+        assertEquals(listOf("TikTok"), fastPartial.failedLabels)
+    }
 }

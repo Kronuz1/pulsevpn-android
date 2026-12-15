@@ -76,6 +76,7 @@ import dev.pulsevpn.android.model.AppSettings
 import dev.pulsevpn.android.model.ConnectionState
 import dev.pulsevpn.android.model.EngineStatus
 import dev.pulsevpn.android.model.MultiIpCheckResult
+import dev.pulsevpn.android.model.NodeServiceReport
 import dev.pulsevpn.android.model.ProxyNode
 import dev.pulsevpn.android.model.ScanProgress
 import dev.pulsevpn.android.model.Subscription
@@ -100,6 +101,7 @@ fun HomeScreen(
     nodes: List<ProxyNode>,
     scanProgress: ScanProgress,
     multiIp: MultiIpCheckResult?,
+    serviceReport: NodeServiceReport? = null,
     busyAction: String?,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
@@ -417,6 +419,53 @@ fun HomeScreen(
                                 maxLines = 1,
                                 softWrap = false
                             )
+                        }
+                    }
+                }
+
+                // Live Service Reachability Badges (YouTube / Telegram / TikTok / ...)
+                if (isConnected && settings.autoSelect.serviceCheckEnabled && serviceReport != null && serviceReport.results.isNotEmpty()) {
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text("Сервисы:", fontSize = 11.sp, color = p.textSecondary)
+                        for (item in serviceReport.results) {
+                            val badgeColor = if (item.ok) p.accentText else p.danger
+                            val badgeBg = if (item.ok) p.accentSoft else p.danger.copy(alpha = 0.14f)
+                            val badgeBorder = if (item.ok) p.accentBorder else p.danger.copy(alpha = 0.45f)
+                            Row(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(badgeBg)
+                                    .border(1.dp, badgeBorder, CircleShape)
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = if (item.ok) "✓ ${item.label}" else "✕ ${item.label}",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = badgeColor,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                                if (item.ok && item.latencyMs != null) {
+                                    Text(
+                                        text = "${item.latencyMs}",
+                                        fontSize = 9.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = p.textSecondary,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
                         }
                     }
                 }

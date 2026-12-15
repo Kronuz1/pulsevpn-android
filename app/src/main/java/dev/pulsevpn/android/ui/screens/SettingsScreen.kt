@@ -48,6 +48,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.pulsevpn.android.BuildConfig
+import dev.pulsevpn.android.engine.ServiceChecker
 import dev.pulsevpn.android.engine.UpdateInfo
 import dev.pulsevpn.android.model.AccentTheme
 import dev.pulsevpn.android.model.AppSettings
@@ -257,6 +258,61 @@ fun SettingsScreen(
                             onUpdateSettings(false) { it.copy(autoSelect = it.autoSelect.copy(pauseOnScreenOff = v)) }
                         }
                     )
+                }
+
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                        Text("Проверка сервисов в автовыборе", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = p.textPrimary)
+                        Text("Выбирать ноды, где реально открываются выбранные сервисы", fontSize = 11.sp, color = p.textSecondary)
+                    }
+                    GlassToggle(
+                        checked = settings.autoSelect.serviceCheckEnabled,
+                        onCheckedChange = { v ->
+                            onUpdateSettings(false) { it.copy(autoSelect = it.autoSelect.copy(serviceCheckEnabled = v)) }
+                        }
+                    )
+                }
+
+                if (settings.autoSelect.serviceCheckEnabled) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        for (svc in ServiceChecker.allServices) {
+                            val selected = settings.autoSelect.requiredServices.any { it.equals(svc.id, true) }
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(if (selected) p.accentSoft else p.cardSubtle)
+                                    .border(1.dp, if (selected) p.accentBorder else p.border, CircleShape)
+                                    .clickable {
+                                        onUpdateSettings(false) { s ->
+                                            val next = s.autoSelect.requiredServices.toMutableList()
+                                            if (selected) next.removeAll { it.equals(svc.id, true) } else next.add(svc.id)
+                                            s.copy(autoSelect = s.autoSelect.copy(requiredServices = next))
+                                        }
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                            ) {
+                                Text(
+                                    text = if (selected) "✓ ${svc.label}" else svc.label,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (selected) p.accentText else p.textSecondary,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    }
                 }
 
                 // Preferred countries for Auto-Select
