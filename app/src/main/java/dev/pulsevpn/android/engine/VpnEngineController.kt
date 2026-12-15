@@ -47,11 +47,13 @@ class VpnEngineController(
 ) {
     companion object {
         const val CURRENT_PROFILE_SCHEMA_VERSION = 1
-        private const val FULL_POOL_CHECK_INTERVAL_SEC = 600L
+        private const val FULL_POOL_CHECK_INTERVAL_SEC = 300L
         private const val CONNECTING_TIMEOUT_MS = 20_000L
         private const val L0_SCREEN_ON_INTERVAL_MS = 5_000L
         private const val L0_SCREEN_OFF_INTERVAL_MS = 15_000L
-        private const val L0_PROBE_TIMEOUT_MS = 2_500
+        private const val L0_FAST_RETRY_DELAY_MS = 1_500L
+        private const val L0_PROBE_TIMEOUT_MS = 2_200
+        private const val L0_SLOW_LATENCY_MS = 1_800
     }
 
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -361,7 +363,8 @@ class VpnEngineController(
         connectingTimeoutJob?.cancel()
         connectingTimeoutJob = null
         val nowSec = System.currentTimeMillis() / 1000
-        lastSwitchAtSec = nowSec
+        // Keep lastSwitchAtSec = 0 so initial pool probe can immediately upgrade from a cold/slow first node!
+        lastSwitchAtSec = 0L
         val cur = _status.value
         _status.value = cur.copy(
             state = ConnectionState.CONNECTED,
@@ -499,7 +502,7 @@ class VpnEngineController(
             }
         } ?: return@withContext Result.failure(IllegalStateException("Нет запасных узлов в пуле"))
 
-        manualChoiceActive = true
+        // Skipping to next best keeps autopilot enabled (skippedNodeIds prevents jumping back to the old node)
         hotSwitchNode(next, closeConnections = true).onFailure { return@withContext Result.failure(it) }
         Result.success(next)
     }
@@ -513,90 +516,125 @@ class VpnEngineController(
     }
 
     /**
-     * Stage 2 (L0): Independent lightweight active-node keep-alive.
-     * Runs every 5s when screen is ON and 15s when screen is OFF (never frozen by pauseOnScreenOff!).
-     * Detects dead active node in <= 10s (<= 30s screen off) and hot-switches WITHOUT restarting sing-box/TUN.
+     * Stage 2 (L0): Independent lightweight active-node keep-alive with verified parallel failover.
+     * - Runs every 5s when screen is ON and 15s when screen is OFF (fast 1.5s retry after first miss!).
+     * - Detects BOTH dead nodes (consecutive fails) AND flapping/zombie nodes (>= 3 fails in last 5
+     *   probes or 3 consecutive probes > 1800ms).
+     * - Probes candidate backups in parallel BEFORE switching so failover ALWAYS lands on a verified
+     *   live node, and closes dead sockets (closeConnections = true) so apps recover immediately!
      */
     private fun startActiveKeepAlive() {
         keepAliveJob?.cancel()
         keepAliveJob = scope.launch {
-            var fails = 0
+            var consecutiveFails = 0
+            var slowStreak = 0
+            val recentOutcomes = ArrayDeque<Boolean>(5)
             var trackedId: String? = _status.value.activeNode?.id
+
             while (isActive && isConnected()) {
-                delay(if (isScreenOn) L0_SCREEN_ON_INTERVAL_MS else L0_SCREEN_OFF_INTERVAL_MS)
+                val waitMs = when {
+                    consecutiveFails > 0 -> L0_FAST_RETRY_DELAY_MS
+                    isScreenOn -> L0_SCREEN_ON_INTERVAL_MS
+                    else -> L0_SCREEN_OFF_INTERVAL_MS
+                }
+                delay(waitMs)
                 if (!isConnected()) break
 
                 val api = clashApi ?: continue
                 val activeNode = _status.value.activeNode ?: continue
                 if (activeNode.id != trackedId) {
                     trackedId = activeNode.id
-                    fails = 0
+                    consecutiveFails = 0
+                    slowStreak = 0
+                    recentOutcomes.clear()
                 }
 
                 val settings = db.loadSettings()
-                val probeUrl = AutoSelector.normalizeProbeUrl(settings.autoSelect.testUrl)
-                val probeRes = api.testDelay(activeNode.id, probeUrl, timeoutMs = L0_PROBE_TIMEOUT_MS)
+                val url1 = AutoSelector.normalizeProbeUrl(settings.autoSelect.testUrl)
+                val url2 = settings.autoSelect.secondaryTestUrl.takeIf { it.isNotBlank() }
+                    ?.let { AutoSelector.normalizeProbeUrl(it) }
+                    ?: "http://www.gstatic.com/generate_204"
 
-                if (probeRes.isSuccess) {
-                    val ms = probeRes.getOrThrow()
-                    fails = 0
-                    val updated = selector.recordSingleProbe(activeNode, true, ms, settings, probeUrl, "L0_keepalive")
+                val r1 = api.testDelay(activeNode.id, url1, timeoutMs = L0_PROBE_TIMEOUT_MS)
+                val (usedUrl, probeRes) = if (r1.isSuccess || url1 == url2) {
+                    url1 to r1
+                } else {
+                    url2 to api.testDelay(activeNode.id, url2, timeoutMs = 1_800)
+                }
+
+                val ok = probeRes.isSuccess
+                val ms = probeRes.getOrNull()
+                if (recentOutcomes.size >= 5) recentOutcomes.removeFirst()
+                recentOutcomes.addLast(ok)
+
+                if (ok && ms != null) {
+                    consecutiveFails = 0
+                    slowStreak = if (ms >= L0_SLOW_LATENCY_MS) slowStreak + 1 else 0
+                    val updated = selector.recordSingleProbe(activeNode, true, ms, settings, usedUrl, "L0_keepalive")
                     db.setAutoState(PulseDb.KEY_LAST_GOOD_NODE, activeNode.id)
                     if (_status.value.activeNode?.id == activeNode.id) {
                         _status.value = _status.value.copy(activeNode = updated)
                     }
-                    continue
+                    if (!AutoSelector.shouldTriggerL0Failover(0, settings.autoSelect.failoverThreshold, recentOutcomes.toList(), slowStreak)) {
+                        continue
+                    }
+                    pushLog("warn", "keeper", "L0: деградация ${activeNode.name} (пинг $ms ms, потерь ${recentOutcomes.count { !it }}/${recentOutcomes.size}) — ищем живую замену...")
+                } else {
+                    consecutiveFails++
+                    slowStreak = 0
+                    selector.recordSingleProbe(activeNode, false, null, settings, usedUrl, "L0_keepalive")
+                    val threshold = settings.autoSelect.failoverThreshold.coerceIn(1, 10)
+                    pushLog("warn", "keeper", "L0: активный узел ${activeNode.name} не ответил ($consecutiveFails/$threshold)")
+                    if (!AutoSelector.shouldTriggerL0Failover(consecutiveFails, threshold, recentOutcomes.toList(), slowStreak)) {
+                        continue
+                    }
                 }
 
-                fails++
-                selector.recordSingleProbe(activeNode, false, null, settings, probeUrl, "L0_keepalive")
-                val threshold = settings.autoSelect.failoverThreshold.coerceIn(1, 10)
-                pushLog("warn", "keeper", "L0: активный узел ${activeNode.name} не ответил ($fails/$threshold)")
-                if (fails < threshold) continue
+                // Trigger verified parallel failover!
+                val closingDead = !ok || recentOutcomes.count { !it } >= 3
+                consecutiveFails = 0
+                slowStreak = 0
+                recentOutcomes.clear()
 
-                fails = 0
-                val skippedSnap = synchronized(skippedNodeIds) { skippedNodeIds.toSet() }
-                val standby = AutoSelector.pickStandby(_status.value.backupNodes, activeNode.id, skippedSnap)
-                    ?: AutoSelector.pickStandby(
-                        db.getNodesByIds(activePoolIds).sortedWith(compareByDescending<ProxyNode> { it.alive }.thenBy { it.score }),
-                        activeNode.id,
-                        skippedSnap
-                    )
-
-                if (standby != null) {
-                    pushLog("warn", "keeper", "L0 Failover → ${standby.name} (${standby.latencyMs ?: 0} ms)")
-                    hotSwitchNode(standby, closeConnections = false)
-                    trackedId = standby.id
-                } else {
-                    rescueExhaustedPoolInPlace(activeNode.id)
-                    trackedId = _status.value.activeNode?.id
+                val switched = performVerifiedFailover(activeNode.id, closeConnections = closingDead)
+                if (switched != null) {
+                    trackedId = switched.id
                 }
             }
         }
     }
 
     /**
-     * Rescues an exhausted standby list by probing other candidates already inside config.json
-     * via Clash API and hot-switching to the first live one — zero TUN restarts!
+     * Probes candidate standbys in parallel waves inside config.json and switches to the fastest
+     * verified live node — zero TUN restarts, zero blind switches to dead backups!
      */
-    private suspend fun rescueExhaustedPoolInPlace(failedActiveId: String) {
-        val api = clashApi ?: return
+    private suspend fun performVerifiedFailover(failedActiveId: String, closeConnections: Boolean): ProxyNode? {
+        val api = clashApi ?: return null
         val settings = db.loadSettings()
-        val otherIds = activePoolIds.filter { it != failedActiveId }.take(40)
-        if (otherIds.isEmpty()) {
-            pushLog("error", "keeper", "В конфиге нет других кандидатов для failover")
-            return
+        val skippedSnap = synchronized(skippedNodeIds) { skippedNodeIds.toSet() }
+        val (winner, updatedPool) = selector.findVerifiedStandby(
+            settings = settings,
+            api = api,
+            poolIds = activePoolIds,
+            failedActiveId = failedActiveId,
+            preferredBackups = _status.value.backupNodes,
+            skippedIds = skippedSnap
+        )
+        if (updatedPool.isNotEmpty()) {
+            refreshPoolSummary(updatedPool)
         }
-        pushLog("warn", "keeper", "Поиск живого резерва среди ${otherIds.size} кандидатов в конфиге...")
-        val probed = selector.checkActivePool(settings, api, activePoolIds, targetIds = otherIds, layer = "L0_rescue")
-        refreshPoolSummary(probed)
-        val winner = probed.firstOrNull { it.id != failedActiveId && it.alive && !it.excluded }
         if (winner != null) {
-            pushLog("info", "keeper", "Найден живой резерв → ${winner.name} (${winner.latencyMs ?: 0} ms)")
-            hotSwitchNode(winner, closeConnections = false)
+            pushLog("warn", "keeper", "Failover → ${winner.name} (${winner.latencyMs ?: 0} ms, проверен)")
+            val res = hotSwitchNode(winner, closeConnections = closeConnections)
+            if (res.isSuccess) return winner
         } else {
-            pushLog("error", "keeper", "Ни один из проверенных кандидатов не ответил — проверьте сеть или обновите подписки")
+            pushLog("error", "keeper", "Ни один из проверенных резервов не ответил — проверьте интернет или обновите подписки")
         }
+        return null
+    }
+
+    private suspend fun rescueExhaustedPoolInPlace(failedActiveId: String) {
+        performVerifiedFailover(failedActiveId, closeConnections = true)
     }
 
     /**
@@ -618,9 +656,17 @@ class VpnEngineController(
         }
     }
 
+    /**
+     * Detects active real-time UDP streams (voice/video calls, WebRTC, gaming) while IGNORING
+     * DNS (53) and HTTP/3 QUIC (80/443) sockets that browsers/YouTube keep open for minutes.
+     */
     private fun hasActiveUdpConnections(): Boolean {
         val conns = clashApi?.getConnections()?.getOrNull()?.connections ?: return false
-        return conns.any { it.network.equals("udp", ignoreCase = true) && !it.isDirect && it.destinationPort != "53" }
+        return conns.any {
+            it.network.equals("udp", ignoreCase = true) &&
+                !it.isDirect &&
+                it.destinationPort !in setOf("53", "80", "443")
+        }
     }
 
     fun onNetworkChangedOrScreenWake(clearCooldowns: Boolean = false) {
@@ -679,9 +725,26 @@ class VpnEngineController(
             if (lastBgScanAtSec == 0L) lastBgScanAtSec = connectedAtSec
             if (lastBgSubRefreshAtSec == 0L) lastBgSubRefreshAtSec = connectedAtSec
 
-            // Initial pool probe right after connecting so backup chips populate immediately
+            // Initial pool probe right after connecting: populates backups AND immediately rescues
+            // if the instant-connect cold node turned out to be dead or very slow!
             delay(900)
-            runCatching { testActivePoolNow() }
+            runCatching {
+                val initApi = clashApi ?: return@runCatching
+                val initSettings = db.loadSettings()
+                val initPool = selector.checkActivePool(initSettings, initApi, activePoolIds, layer = "L1_init")
+                lastFullPoolCheckSec = System.currentTimeMillis() / 1000
+                refreshPoolSummary(initPool)
+                val initActive = _status.value.activeNode
+                if (initActive != null && initSettings.autoSelectEnabled && !manualChoiceActive && !initActive.pinned) {
+                    val skippedSnap = synchronized(skippedNodeIds) { skippedNodeIds.toSet() }
+                    val bestLive = initPool.firstOrNull { it.id != initActive.id && it.alive && !it.excluded && it.id !in skippedSnap }
+                    val activeDeadOrSlow = !initActive.alive || (initActive.latencyMs ?: 9999) >= 800
+                    if (bestLive != null && (activeDeadOrSlow || (initActive.latencyMs ?: 9999) - (bestLive.latencyMs ?: 9999) >= 250)) {
+                        pushLog("info", "selector", "Быстрая оптимизация старта → ${bestLive.name} (${bestLive.latencyMs ?: 0} ms)")
+                        hotSwitchNode(bestLive, closeConnections = !initActive.alive)
+                    }
+                }
+            }
 
             while (isConnected()) {
                 val settings = db.loadSettings()
@@ -696,10 +759,11 @@ class VpnEngineController(
                 val nowSec = System.currentTimeMillis() / 1000
 
                 // Two-tier probing: light check (active + top 3 backups) every cycle,
-                // full top-pool check every 10 minutes or if active node is degraded.
+                // full top-pool check every 5 minutes, if active node is degraded, OR if fewer than 2 backups are alive!
                 val curActive = _status.value.activeNode
-                val activeDegraded = curActive == null || !curActive.alive || curActive.failStreak > 0
-                val fullDue = (nowSec - lastFullPoolCheckSec >= FULL_POOL_CHECK_INTERVAL_SEC) || activeDegraded
+                val aliveBackups = _status.value.backupNodes.count { it.alive && !it.excluded }
+                val activeDegraded = curActive == null || !curActive.alive || curActive.failStreak > 0 || (curActive.latencyMs ?: 0) >= 800
+                val fullDue = (nowSec - lastFullPoolCheckSec >= FULL_POOL_CHECK_INTERVAL_SEC) || activeDegraded || aliveBackups < 2
                 val targetIds = if (fullDue) {
                     null
                 } else {

@@ -78,20 +78,20 @@ class AutoSelectorTest {
     }
 
     @Test
-    fun `switches only after full hysteresis streak and respects 180s cooldown`() {
+    fun `switches only after full hysteresis streak and respects 90s cooldown`() {
         val evaluator = SwitchEvaluator()
         val settings = AppSettings(
             autoSelectEnabled = true,
-            autoSelect = AutoSelectSettings(hysteresisMs = 150, hysteresisStreak = 2, failoverThreshold = 2)
+            autoSelect = AutoSelectSettings(hysteresisMs = 100, hysteresisStreak = 2, failoverThreshold = 2)
         )
         val active = node("nA", alive = true, score = 300f, latencyMs = 300, p50Ms = 300, p90Ms = 320)
         val faster = node("nB", alive = true, score = 50f, latencyMs = 50, p50Ms = 50, p90Ms = 60)
         val pool = listOf(faster, active)
 
-        // Within 180s cooldown -> always Keep
+        // Within 90s cooldown -> always Keep for healthy active node
         assertEquals(
             AutoSelector.EvalDecision.Keep,
-            evaluator.decideSwitch(settings, active, pool, nowSec = 1000, lastSwitchAtSec = 900)
+            evaluator.decideSwitch(settings, active, pool, nowSec = 1050, lastSwitchAtSec = 1000)
         )
         evaluator.reset()
 
@@ -107,23 +107,30 @@ class AutoSelectorTest {
     }
 
     @Test
-    fun `UpgradePolicy blocks flap during cooldown, active UDP, worse loss, or single confirmation`() {
+    fun `UpgradePolicy blocks flap during cooldown, active UDP, worse loss, or single confirmation, but rescues severe degradation immediately`() {
         val active = NodeStats("nA", p50 = 300, p90 = 320, lossRate = 0.0f, attempts = 10)
+        val degraded = NodeStats("nA", p50 = 1200, p90 = 1800, lossRate = 0.4f, attempts = 10)
         val better = NodeStats("nB", p50 = 50, p90 = 60, lossRate = 0.0f, attempts = 10)
         val lossy = NodeStats("nC", p50 = 30, p90 = 40, lossRate = 0.15f, attempts = 10)
 
-        assertTrue(UpgradePolicy.shouldUpgrade(active, better, 1100, 1000, false, false, 2) is UpgradeDecision.Keep)
+        assertTrue(UpgradePolicy.shouldUpgrade(active, better, 1050, 1000, false, false, 2) is UpgradeDecision.Keep)
         assertTrue(UpgradePolicy.shouldUpgrade(active, better, 2000, 1000, false, true, 2) is UpgradeDecision.Defer)
         assertTrue(UpgradePolicy.shouldUpgrade(active, better, 2000, 1000, false, false, 1) is UpgradeDecision.Keep)
         assertTrue(UpgradePolicy.shouldUpgrade(active, lossy, 2000, 1000, false, false, 2) is UpgradeDecision.Keep)
         assertTrue(UpgradePolicy.shouldUpgrade(active, better, 2000, 1000, true, false, 2) is UpgradeDecision.Keep)
+
+        // Severe degradation bypasses cooldown & UDP deferral immediately!
+        val rescue = UpgradePolicy.shouldUpgrade(degraded, better, 1010, 1000, false, true, 1)
+        assertTrue(rescue is UpgradeDecision.Switch)
+        assertTrue((rescue as UpgradeDecision.Switch).closeConnections)
+
         val ok = UpgradePolicy.shouldUpgrade(active, better, 2000, 1000, false, false, 2)
         assertTrue(ok is UpgradeDecision.Switch)
         assertEquals("nB", (ok as UpgradeDecision.Switch).nodeId)
     }
 
     @Test
-    fun `failover triggers when active dies and reports PoolExhausted if none alive`() {
+    fun `failover triggers when active dies, closes dead connections, and reports PoolExhausted if none alive`() {
         val evaluator = SwitchEvaluator()
         val settings = AppSettings(autoSelect = AutoSelectSettings(failoverThreshold = 2))
         val deadA = node("nA", alive = false, score = 99999f, failStreak = 2)
@@ -131,7 +138,7 @@ class AutoSelectorTest {
 
         val sw = evaluator.decideSwitch(settings, deadA, listOf(backupB, deadA))
         assertTrue(sw is AutoSelector.EvalDecision.Switch)
-        assertFalse((sw as AutoSelector.EvalDecision.Switch).closeConnections)
+        assertTrue((sw as AutoSelector.EvalDecision.Switch).closeConnections)
         assertEquals("nB", sw.node.id)
 
         val deadB = node("nB", alive = false, score = 99999f, failStreak = 2)
@@ -165,7 +172,7 @@ class AutoSelectorTest {
     }
 
     @Test
-    fun `pickStandby prefers alive non-skipped backup`() {
+    fun `pickStandby prefers alive non-skipped backup and never picks dead nodes`() {
         val backups = listOf(
             node("b1", alive = true),
             node("b2", alive = true),
@@ -173,6 +180,17 @@ class AutoSelectorTest {
         )
         assertEquals("b2", AutoSelector.pickStandby(backups, activeId = "active", skippedIds = setOf("b1"))?.id)
         assertEquals("b1", AutoSelector.pickStandby(backups, activeId = "active", skippedIds = emptySet())?.id)
+        assertEquals(null, AutoSelector.pickStandby(listOf(node("dead", alive = false)), activeId = "active"))
+    }
+
+    @Test
+    fun `shouldTriggerL0Failover catches consecutive fails, flapping 50pct loss, and slow zombie nodes`() {
+        assertFalse(AutoSelector.shouldTriggerL0Failover(1, 2, listOf(true, true, false), 0))
+        assertTrue(AutoSelector.shouldTriggerL0Failover(2, 2, listOf(true, false, false), 0))
+        // Flapping: fail-ok-fail-ok-fail -> consecutiveFails=0 or 1, still triggers!
+        assertTrue(AutoSelector.shouldTriggerL0Failover(0, 2, listOf(false, true, false, false, true), 0))
+        // Slow zombie: 3 consecutive >1800ms
+        assertTrue(AutoSelector.shouldTriggerL0Failover(0, 2, listOf(true, true, true), 3))
     }
 
     @Test

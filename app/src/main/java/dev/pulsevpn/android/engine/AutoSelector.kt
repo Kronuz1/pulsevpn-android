@@ -50,13 +50,13 @@ class SwitchEvaluator(
         val bestBackup = pool.firstOrNull { it.id != refreshedActive.id && it.alive && !it.excluded && it.id !in skippedIds }
             ?: pool.firstOrNull { it.id != refreshedActive.id && it.alive && !it.excluded }
 
-        // 1. Always rescue with Failover if active node actually died
+        // 1. Always rescue with Failover if active node actually died (MUST close dead sockets!)
         if (!refreshedActive.alive && refreshedActive.failStreak >= settings.autoSelect.failoverThreshold) {
             return if (bestBackup != null) {
                 betterStreak.clear()
                 AutoSelector.EvalDecision.Switch(
                     bestBackup,
-                    closeConnections = false,
+                    closeConnections = true,
                     reason = "Failover: ${refreshedActive.name} не отвечает → ${bestBackup.name} (${bestBackup.latencyMs ?: 0} ms)"
                 )
             } else {
@@ -74,8 +74,8 @@ class SwitchEvaluator(
 
         val activeStats = metrics.getOrFallback(refreshedActive)
         val bestStats = metrics.getOrFallback(nonSkippedBest)
-        val upgradeThreshold = maxOf(settings.autoSelect.hysteresisMs.toFloat(), UpgradePolicy.DEFAULT_UPGRADE_THRESHOLD)
-        val requiredConfirms = settings.autoSelect.hysteresisStreak.coerceIn(2, 10)
+        val upgradeThreshold = settings.autoSelect.hysteresisMs.coerceIn(60, 1000).toFloat()
+        val requiredConfirms = settings.autoSelect.hysteresisStreak.coerceIn(1, 5)
 
         val gain = NodeMetricsStore.computeScore(activeStats) - NodeMetricsStore.computeScore(bestStats)
         val confirmCount = if (gain >= upgradeThreshold) {
@@ -103,7 +103,11 @@ class SwitchEvaluator(
                 AutoSelector.EvalDecision.Switch(
                     node = nonSkippedBest,
                     closeConnections = dec.closeConnections,
-                    reason = "Автовыбор: ${nonSkippedBest.name} стабильно лучше (+${gain.toInt()} очков, p50=${bestStats.p50} ms)"
+                    reason = if (UpgradePolicy.isSeverelyDegraded(activeStats)) {
+                        "Деградация ${refreshedActive.name} (p50=${activeStats.p50} ms) → ${nonSkippedBest.name} (p50=${bestStats.p50} ms)"
+                    } else {
+                        "Автовыбор: ${nonSkippedBest.name} стабильно лучше (+${gain.toInt()} очков, p50=${bestStats.p50} ms)"
+                    }
                 )
             }
             is UpgradeDecision.Keep, is UpgradeDecision.Defer -> AutoSelector.EvalDecision.Keep
@@ -159,7 +163,7 @@ class AutoSelector(
         }
 
         /**
-         * Pure selection of a standby node from current backups (used by L0 keep-alive).
+         * Pure selection of a LIVE standby node from current backups (NEVER returns a dead node!).
          */
         fun pickStandby(
             backups: List<ProxyNode>,
@@ -168,7 +172,24 @@ class AutoSelector(
         ): ProxyNode? =
             backups.firstOrNull { it.alive && !it.excluded && it.id != activeId && it.id !in skippedIds }
                 ?: backups.firstOrNull { it.alive && !it.excluded && it.id != activeId }
-                ?: backups.firstOrNull { !it.excluded && it.id != activeId }
+
+        /**
+         * Evaluates whether a sliding window of recent L0 keep-alive outcomes indicates a dead
+         * or flapping/zombie active node that needs immediate failover.
+         */
+        fun shouldTriggerL0Failover(
+            consecutiveFails: Int,
+            failoverThreshold: Int,
+            recentOutcomes: List<Boolean>,
+            recentSlowStreak: Int
+        ): Boolean {
+            if (consecutiveFails >= failoverThreshold.coerceIn(1, 10)) return true
+            // Flapping / high packet-loss zombie (e.g., FAIL-OK-FAIL-OK-FAIL = 3/5 failures)
+            if (recentOutcomes.size >= 4 && recentOutcomes.count { !it } >= 3) return true
+            // Severe persistent lag zombie (3 consecutive probes > 1800ms)
+            if (recentSlowStreak >= 3) return true
+            return false
+        }
 
         /**
          * Pure instant candidate selection (zero network, <= 5ms) for instant connect.
@@ -687,6 +708,108 @@ class AutoSelector(
         }
         db.batchSaveNodeStats(batchUpdates)
         existingById.values.sortedWith(compareByDescending<ProxyNode> { it.alive }.thenBy { it.score })
+    }
+
+    /**
+     * Verified parallel failover search inside the already-loaded config.json candidates (up to 250).
+     * Probes waves of candidates concurrently via Clash API (wave 1: top 8 backups; wave 2: next 24
+     * round-robin across subscriptions; wave 3: next 40) and returns the fastest LIVE node right now,
+     * eliminating blind switches to stale/dead standbys!
+     */
+    suspend fun findVerifiedStandby(
+        settings: AppSettings,
+        api: ClashApiClient,
+        poolIds: List<String>,
+        failedActiveId: String,
+        preferredBackups: List<ProxyNode>,
+        skippedIds: Set<String>
+    ): Pair<ProxyNode?, List<ProxyNode>> = withContext(Dispatchers.IO) {
+        val allNodes = db.getNodesByIds(poolIds).filter { !it.excluded && it.id != failedActiveId }
+        if (allNodes.isEmpty()) return@withContext (null to emptyList())
+
+        val byId = allNodes.associateBy { it.id }
+        val ordered = LinkedHashSet<String>()
+
+        // 1) Preferred live backups first (non-skipped)
+        preferredBackups
+            .filter { it.id != failedActiveId && !it.excluded && it.id !in skippedIds && it.id in byId }
+            .forEach { ordered.add(it.id) }
+
+        // 2) Remaining nodes interleaved round-robin across subscriptions (alive/best first)
+        val bySub = allNodes
+            .sortedWith(compareByDescending<ProxyNode> { it.alive }.thenBy { it.score })
+            .groupBy { it.subscriptionId }
+            .values
+            .map { ArrayDeque(it) }
+        var added = true
+        while (added) {
+            added = false
+            for (q in bySub) {
+                if (q.isNotEmpty()) {
+                    val n = q.removeFirst()
+                    if (n.id !in skippedIds) ordered.add(n.id)
+                    added = true
+                }
+            }
+        }
+        // 3) Skipped nodes as last resort if everything else failed
+        allNodes.filter { it.id in skippedIds }.forEach { ordered.add(it.id) }
+
+        val candidateQueue = ordered.toList()
+        val waves = listOf(0 until 8, 8 until 32, 32 until 72)
+        val url1 = normalizeProbeUrl(settings.autoSelect.testUrl)
+        val url2 = settings.autoSelect.secondaryTestUrl.takeIf { it.isNotBlank() }?.let { normalizeProbeUrl(it) }
+            ?: "http://www.gstatic.com/generate_204"
+        val now = System.currentTimeMillis() / 1000
+        val cooldownSecs = settings.autoSelect.cooldownMins * 60L
+        val updatedMap = byId.toMutableMap()
+
+        for (wave in waves) {
+            val slice = candidateQueue.subList(wave.first.coerceAtMost(candidateQueue.size), (wave.last + 1).coerceAtMost(candidateQueue.size))
+            if (slice.isEmpty()) break
+
+            val sem = Semaphore(12)
+            val measured = coroutineScope {
+                slice.map { id ->
+                    async {
+                        sem.withPermit {
+                            val r1 = api.testDelay(id, url1, 2200)
+                            val (usedUrl, res) = if (r1.isSuccess || url1 == url2) {
+                                url1 to r1
+                            } else {
+                                url2 to api.testDelay(id, url2, 2000)
+                            }
+                            Triple(id, usedUrl, res)
+                        }
+                    }
+                }.awaitAll()
+            }
+
+            val batchUpdates = mutableListOf<PulseDb.NodeStatsUpdate>()
+            val liveWave = mutableListOf<ProxyNode>()
+            for ((id, usedUrl, res) in measured) {
+                val node = updatedMap[id] ?: continue
+                val ok = res.isSuccess
+                val ms = res.getOrNull()
+                probeRecorder?.record(id, usedUrl, ok, ms, "L0_verified_failover")
+                val stats = metricsStore.record(id, ok, ms)
+                val u = buildStatsUpdate(node, stats, ok, ms, settings.autoSelect.failoverThreshold, cooldownSecs, now)
+                batchUpdates.add(u)
+                val next = applyUpdateToNode(node, u)
+                updatedMap[id] = next
+                if (ok) liveWave.add(next)
+            }
+            db.batchSaveNodeStats(batchUpdates)
+
+            if (liveWave.isNotEmpty()) {
+                val winner = liveWave.minByOrNull { it.latencyMs ?: Int.MAX_VALUE }
+                val sortedAll = updatedMap.values.sortedWith(compareByDescending<ProxyNode> { it.alive }.thenBy { it.score })
+                return@withContext (winner to sortedAll)
+            }
+        }
+
+        val sortedAll = updatedMap.values.sortedWith(compareByDescending<ProxyNode> { it.alive }.thenBy { it.score })
+        null to sortedAll
     }
 
     sealed class EvalDecision {

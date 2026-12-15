@@ -99,10 +99,15 @@ sealed class UpgradeDecision {
 }
 
 object UpgradePolicy {
-    const val DEFAULT_COOLDOWN_SEC = 180L
-    const val DEFAULT_UPGRADE_THRESHOLD = 150f
+    const val DEFAULT_COOLDOWN_SEC = 90L
+    const val DEFAULT_UPGRADE_THRESHOLD = 100f
     const val DEFAULT_CONFIRMATIONS = 2
     const val DEFAULT_MAX_LOSS_DELTA = 0.05f
+    const val SEVERE_LATENCY_MS = 900
+    const val SEVERE_LOSS_RATE = 0.30f
+
+    fun isSeverelyDegraded(stats: NodeStats): Boolean =
+        stats.lossRate >= SEVERE_LOSS_RATE || stats.p50 >= SEVERE_LATENCY_MS
 
     fun shouldUpgrade(
         active: NodeStats,
@@ -119,10 +124,21 @@ object UpgradePolicy {
     ): UpgradeDecision {
         if (best.nodeId == active.nodeId) return UpgradeDecision.Keep("уже на лучшем узле")
         if (manualChoice) return UpgradeDecision.Keep("ручной выбор")
+
+        val activeDegraded = isSeverelyDegraded(active)
+        val bestHealthy = best.lossRate < 0.15f && best.p50 < 500
+        if (activeDegraded && bestHealthy) {
+            return UpgradeDecision.Switch(
+                nodeId = best.nodeId,
+                closeConnections = active.lossRate >= SEVERE_LOSS_RATE,
+                reason = "Деградация активного (p50=${active.p50}мс, loss=${(active.lossRate * 100).toInt()}%) → ${best.nodeId} (p50=${best.p50}мс)"
+            )
+        }
+
         if (lastSwitchAtSec > 0L && nowSec - lastSwitchAtSec < cooldownSec) {
             return UpgradeDecision.Keep("cooldown переключений (${nowSec - lastSwitchAtSec}/${cooldownSec}с)")
         }
-        if (activeUdp) return UpgradeDecision.Defer("активный UDP (звонок/QUIC)", 60)
+        if (activeUdp) return UpgradeDecision.Defer("активный UDP (звонок/игры)", 60)
 
         val activeScore = NodeMetricsStore.computeScore(active)
         val bestScore = NodeMetricsStore.computeScore(best)
