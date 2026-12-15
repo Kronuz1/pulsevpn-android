@@ -708,17 +708,22 @@ class AutoSelector(
         val url1 = normalizeProbeUrl(settings.autoSelect.testUrl)
         val url2 = settings.autoSelect.secondaryTestUrl.takeIf { it.isNotBlank() }?.let { normalizeProbeUrl(it) }
             ?: "http://www.gstatic.com/generate_204"
+        val isInitFast = layer == "L1_init"
         val measured = coroutineScope {
             probeIds.map { id ->
                 async {
                     sem.withPermit {
-                        val r1 = api.testDelay(id, url1, 4000)
-                        val (usedUrl, res) = if (r1.isSuccess || url1 == url2) {
-                            url1 to r1
+                        if (isInitFast) {
+                            Triple(id, url1, api.testDelay(id, url1, 2500))
                         } else {
-                            url2 to api.testDelay(id, url2, 4000)
+                            val r1 = api.testDelay(id, url1, 3500)
+                            val (usedUrl, res) = if (r1.isSuccess || url1 == url2) {
+                                url1 to r1
+                            } else {
+                                url2 to api.testDelay(id, url2, 3000)
+                            }
+                            Triple(id, usedUrl, res)
                         }
-                        Triple(id, usedUrl, res)
                     }
                 }
             }.awaitAll()
@@ -764,11 +769,16 @@ class AutoSelector(
             .filter { it.id != failedActiveId && !it.excluded && it.id !in skippedIds && it.id in byId }
             .forEach { ordered.add(it.id) }
 
-        // 2) Remaining nodes interleaved round-robin across subscriptions (alive/best first)
+        // 2) Remaining nodes interleaved round-robin across subscriptions,
+        //    prioritizing subscriptions that already have working/alive nodes (e.g. cascade/RU-relay subs)!
         val bySub = allNodes
             .sortedWith(compareByDescending<ProxyNode> { it.alive }.thenBy { it.score })
             .groupBy { it.subscriptionId }
             .values
+            .sortedWith(
+                compareByDescending<List<ProxyNode>> { grp -> grp.count { it.alive } }
+                    .thenBy { grp -> grp.minOfOrNull { it.score } ?: Float.MAX_VALUE }
+            )
             .map { ArrayDeque(it) }
         var added = true
         while (added) {
@@ -785,11 +795,10 @@ class AutoSelector(
         allNodes.filter { it.id in skippedIds }.forEach { ordered.add(it.id) }
 
         val candidateQueue = ordered.toList()
-        val waves = listOf(0 until 8, 8 until 32, 32 until 72)
+        val waves = listOf(0 until 12, 12 until 36, 36 until 68)
         val url1 = normalizeProbeUrl(settings.autoSelect.testUrl)
-        val url2 = settings.autoSelect.secondaryTestUrl.takeIf { it.isNotBlank() }?.let { normalizeProbeUrl(it) }
-            ?: "http://www.gstatic.com/generate_204"
         val now = System.currentTimeMillis() / 1000
+        val startedAtMs = System.currentTimeMillis()
         val cooldownSecs = settings.autoSelect.cooldownMins * 60L
         val updatedMap = byId.toMutableMap()
 
@@ -798,21 +807,19 @@ class AutoSelector(
         var bestPartialWinner: Pair<ProxyNode, dev.pulsevpn.android.model.NodeServiceReport>? = null
 
         for (wave in waves) {
+            // Hard 12-second total failover budget so UI/tunnel never stalls for 45+ seconds
+            if (System.currentTimeMillis() - startedAtMs >= 12_000L) break
             val slice = candidateQueue.subList(wave.first.coerceAtMost(candidateQueue.size), (wave.last + 1).coerceAtMost(candidateQueue.size))
             if (slice.isEmpty()) break
 
-            val sem = Semaphore(12)
+            // Single-URL high-concurrency wave probe (2200ms) -> 3x faster than double-URL 4.2s per dead node!
+            // Live winners are immediately verified against real services (YouTube/Telegram/TikTok) right below.
+            val sem = Semaphore(20)
             val measured = coroutineScope {
                 slice.map { id ->
                     async {
                         sem.withPermit {
-                            val r1 = api.testDelay(id, url1, 2200)
-                            val (usedUrl, res) = if (r1.isSuccess || url1 == url2) {
-                                url1 to r1
-                            } else {
-                                url2 to api.testDelay(id, url2, 2000)
-                            }
-                            Triple(id, usedUrl, res)
+                            Triple(id, url1, api.testDelay(id, url1, 2200))
                         }
                     }
                 }.awaitAll()

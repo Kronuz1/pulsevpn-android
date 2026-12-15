@@ -44,7 +44,11 @@ class ClashApiClient(port: Int, private val secret: String) {
             .url("$baseUrl/proxies/${enc(outboundTag)}/delay?url=${enc(testUrl)}&timeout=$timeoutMs")
             .header("Authorization", auth())
             .build()
-        http.newCall(req).execute().use { resp ->
+        val callClient = http.newBuilder()
+            .callTimeout((timeoutMs + 1500).toLong(), TimeUnit.MILLISECONDS)
+            .readTimeout((timeoutMs + 1200).toLong(), TimeUnit.MILLISECONDS)
+            .build()
+        callClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) error("HTTP ${resp.code}")
             val delay = JSONObject(resp.body?.string().orEmpty()).optInt("delay", 0)
             if (delay <= 0) error("Zero delay")
