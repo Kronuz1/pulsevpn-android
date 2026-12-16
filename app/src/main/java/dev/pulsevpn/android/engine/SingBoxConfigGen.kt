@@ -519,6 +519,14 @@ object SingBoxConfigGen {
             "vless", "vmess" -> {
                 val uuid = if (ob.isNull("uuid")) "" else ob.optString("uuid", "").trim()
                 if (uuid.length < 8 || uuid.equals("null", true)) return null
+                if (ob.has("packet_encoding")) {
+                    val pe = if (ob.isNull("packet_encoding")) "" else ob.optString("packet_encoding", "").trim().lowercase()
+                    if (pe == "xudp" || pe == "packetaddr") {
+                        ob.put("packet_encoding", pe)
+                    } else {
+                        ob.remove("packet_encoding")
+                    }
+                }
             }
             "hysteria2", "trojan" -> {
                 val pw = if (ob.isNull("password")) "" else ob.optString("password", "").trim()
@@ -548,6 +556,20 @@ object SingBoxConfigGen {
             else -> return null
         }
 
+        if (ob.has("transport")) {
+            val trObj = ob.optJSONObject("transport")
+            if (trObj == null) {
+                ob.remove("transport")
+            } else {
+                val trType = trObj.optString("type", "").trim().lowercase()
+                when (trType) {
+                    "", "tcp", "none", "raw" -> ob.remove("transport")
+                    "ws", "grpc", "http", "httpupgrade", "quic" -> {}
+                    else -> return null
+                }
+            }
+        }
+
         if (type == "vless" && ob.has("flow")) {
             val flow = if (ob.isNull("flow")) "" else ob.optString("flow", "").trim().removeSuffix("-udp443")
             if (flow.equals("xtls-rprx-vision", ignoreCase = true)) {
@@ -561,6 +583,7 @@ object SingBoxConfigGen {
             if (tls.has("server_name") && (tls.isNull("server_name") || tls.optString("server_name").equals("null", true) || tls.optString("server_name").isBlank())) {
                 tls.put("server_name", server)
             }
+            var realityEnabled = false
             tls.optJSONObject("reality")?.let { r ->
                 if (r.optBoolean("enabled", false)) {
                     val pbk = if (r.isNull("public_key")) "" else r.optString("public_key", "").trim()
@@ -575,11 +598,18 @@ object SingBoxConfigGen {
                             sid.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
                         if (validSid) r.put("short_id", sid) else r.remove("short_id")
                     }
+                    realityEnabled = true
                 }
             }
             tls.optJSONObject("utls")?.let { u ->
-                if (u.has("fingerprint") && (u.isNull("fingerprint") || u.optString("fingerprint").equals("null", true) || u.optString("fingerprint").isBlank())) {
+                val validFps = setOf("chrome", "firefox", "edge", "safari", "360", "qq", "ios", "android", "random", "randomized")
+                val fp = if (u.isNull("fingerprint")) "" else u.optString("fingerprint", "").trim().lowercase()
+                if (fp in validFps) {
+                    u.put("fingerprint", fp)
+                } else if (realityEnabled || u.optBoolean("enabled", false)) {
                     u.put("fingerprint", "chrome")
+                } else {
+                    tls.remove("utls")
                 }
             }
         }

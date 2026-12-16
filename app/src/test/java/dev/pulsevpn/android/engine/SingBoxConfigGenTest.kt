@@ -228,4 +228,32 @@ class SingBoxConfigGenTest {
         assertEquals("n_2", sel.getString("default"))
         assertEquals(1, sel.getJSONArray("outbounds").length())
     }
+
+    @Test
+    fun `sanitizeAndValidateOutbound fixes unknown uTLS fingerprint hellosafari_16_0 and packet_encoding none`() {
+        val dirty = JSONObject()
+            .put("type", "vless")
+            .put("server", "vpn.example.com")
+            .put("server_port", 443)
+            .put("uuid", "11111111-2222-3333-4444-555555555555")
+            .put("packet_encoding", "none")
+            .put(
+                "tls",
+                JSONObject()
+                    .put("enabled", true)
+                    .put("utls", JSONObject().put("enabled", true).put("fingerprint", "hellosafari_16_0"))
+            )
+        val cleaned = SingBoxConfigGen.sanitizeAndValidateOutbound(dirty)
+        assertNotNull(cleaned)
+        assertTrue(!cleaned!!.has("packet_encoding"))
+        assertEquals("chrome", cleaned.getJSONObject("tls").getJSONObject("utls").getString("fingerprint"))
+
+        val badTransport = JSONObject()
+            .put("type", "vless")
+            .put("server", "vpn.example.com")
+            .put("server_port", 443)
+            .put("uuid", "11111111-2222-3333-4444-555555555555")
+            .put("transport", JSONObject().put("type", "xhttp"))
+        assertNull(SingBoxConfigGen.sanitizeAndValidateOutbound(badTransport))
+    }
 }

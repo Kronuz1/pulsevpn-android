@@ -40,19 +40,23 @@ class SubscriptionFetcher(private val db: PulseDb) {
     var deviceHeadersProvider: (() -> DeviceIdentity.DeviceHeaders?)? = null
 
     private val directClient = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(18, TimeUnit.SECONDS)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 
+    /**
+     * When VPN is connected, try the local VPN proxy FIRST (since many subscription hosts like
+     * github/raw.githubusercontent are blocked directly in RU), falling back to direct if needed.
+     */
     private fun buildClients(): List<OkHttpClient> {
         val proxy = proxyProvider?.invoke()
         return if (proxy != null) {
             listOf(
                 OkHttpClient.Builder()
                     .applyLocalProxy(proxy)
-                    .connectTimeout(10, TimeUnit.SECONDS)
-                    .readTimeout(18, TimeUnit.SECONDS)
+                    .connectTimeout(8, TimeUnit.SECONDS)
+                    .readTimeout(12, TimeUnit.SECONDS)
                     .followRedirects(true)
                     .build(),
                 directClient
@@ -62,7 +66,10 @@ class SubscriptionFetcher(private val db: PulseDb) {
         }
     }
 
-    suspend fun refreshSubscriptions(targetIds: Set<String>? = null): SubRefreshSummary = withContext(Dispatchers.IO) {
+    suspend fun refreshSubscriptions(
+        targetIds: Set<String>? = null,
+        maxConcurrency: Int = 3
+    ): SubRefreshSummary = withContext(Dispatchers.IO) {
         val all = db.listSubscriptions()
         val targets = if (targetIds != null) {
             all.filter { it.id in targetIds }
@@ -70,7 +77,7 @@ class SubscriptionFetcher(private val db: PulseDb) {
             all.filter { it.enabled }
         }
 
-        val sem = Semaphore(4)
+        val sem = Semaphore(maxConcurrency.coerceIn(1, 4))
         val results = coroutineScope {
             targets.map { sub ->
                 async {

@@ -127,6 +127,17 @@ object ServiceChecker {
     }
 
     /**
+     * Marks a node as failing all required services (0/N) for the 5-min penalty TTL
+     * (e.g. when a server passes tiny 204 probes but fails >16 KB TSPU real data transfer).
+     */
+    fun markZeroServices(nodeId: String, requiredIds: List<String>, nowSec: Long = System.currentTimeMillis() / 1000) {
+        val specs = resolveSpecs(requiredIds)
+        if (specs.isEmpty()) return
+        val failed = specs.map { ServiceProbeResult(it.id, it.label, ok = false) }
+        cache[nodeId] = NodeServiceReport(nodeId, failed, nowSec)
+    }
+
+    /**
      * Checks a specific outbound [nodeId] against all [serviceIds] in parallel via Clash API
      * (without switching the active proxy or disrupting active user traffic!).
      */
@@ -205,6 +216,48 @@ object ServiceChecker {
         val report = NodeServiceReport(nodeId, results, now)
         cache[nodeId] = report
         report
+    }
+
+    /**
+     * Verifies real >16 KB data transfer through the active tunnel node to catch Russian TSPU
+     * 16 KB TCP blackhole blocks (where tiny 204/HEAD probes succeed in 300ms, then real traffic
+     * silently hangs at ~16 KB with 15s context deadline exceeded).
+     * Downloads at most 32 KB with a fallback URL so a single CDN glitch never false-triggers.
+     */
+    suspend fun verifyRealDataTransfer(proxy: LocalProxyConfig): Boolean = withContext(Dispatchers.IO) {
+        val urls = listOf(
+            "https://speed.cloudflare.com/__down?bytes=32768",
+            "https://www.gstatic.com/webp/gallery/1.webp"
+        )
+        val client = OkHttpClient.Builder()
+            .applyLocalProxy(proxy)
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .callTimeout(5, TimeUnit.SECONDS)
+            .build()
+
+        val buf = ByteArray(8192)
+        for (url in urls) {
+            val passed = runCatching {
+                val req = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36")
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use false
+                    val stream = resp.body?.byteStream() ?: return@use false
+                    var total = 0
+                    while (total < 24_576) {
+                        val n = stream.read(buf)
+                        if (n <= 0) break
+                        total += n
+                    }
+                    total >= 24_576
+                }
+            }.getOrDefault(false)
+            if (passed) return@withContext true
+        }
+        false
     }
 
     /**

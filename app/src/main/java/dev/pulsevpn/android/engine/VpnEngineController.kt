@@ -55,6 +55,7 @@ class ActiveErrorBurstDetector(
     private val windowMs: Long = 15_000L,
     private val wakeThreshold: Int = 5,
     private val eofFailoverThreshold: Int = 8,
+    private val timeoutFailoverThreshold: Int = 10,
     private val wakeCooldownMs: Long = 4_000L,
     private val failoverCooldownMs: Long = 25_000L
 ) {
@@ -98,7 +99,9 @@ class ActiveErrorBurstDetector(
         allErrors.addLast(nowMs)
         if (isEof) eofErrors.addLast(nowMs)
 
-        if (eofErrors.size >= eofFailoverThreshold && nowMs - lastFailoverAtMs >= failoverCooldownMs) {
+        if ((eofErrors.size >= eofFailoverThreshold || allErrors.size >= timeoutFailoverThreshold) &&
+            nowMs - lastFailoverAtMs >= failoverCooldownMs
+        ) {
             lastFailoverAtMs = nowMs
             allErrors.clear()
             eofErrors.clear()
@@ -400,23 +403,10 @@ class VpnEngineController(
     private fun launchPostConnectHousekeeping(settings: AppSettings) {
         housekeepingJob?.cancel()
         housekeepingJob = scope.launch {
-            // Give startup failover + first user connections 5s of uninterrupted priority
-            delay(5_000)
-            if (!isConnected()) return@launch
-            // 1. Refresh stale/empty subscriptions in background (never blocks connect)
-            if (settings.subAutoUpdateHours > 0) {
-                val now = System.currentTimeMillis() / 1000
-                val staleSec = settings.subAutoUpdateHours * 3600L
-                val staleIds = db.listSubscriptions()
-                    .filter { it.enabled && it.autoUpdate && (it.nodeCount == 0 || it.lastUpdated == null || now - it.lastUpdated >= staleSec) }
-                    .map { it.id }
-                    .toSet()
-                if (staleIds.isNotEmpty()) {
-                    pushLog("info", "subs", "Фоновое обновление ${staleIds.size} устаревших подписок...")
-                    runCatching { fetcher.refreshSubscriptions(staleIds) }
-                }
-            }
-            // 2. Download missing .srs rule-sets in background (applied on next connect)
+            // Give startup failover + TSPU 32KB check + first user connections 45s of uninterrupted LTE priority
+            delay(45_000)
+            if (!isConnected() || failoverMutex.isLocked) return@launch
+            // 1. Download missing .srs rule-sets in background (applied on next connect)
             if (settings.splitRoutingEnabled || settings.adblockEnabled) {
                 runCatching {
                     RuleSetManager.downloadMissing(
@@ -427,18 +417,32 @@ class VpnEngineController(
                     )
                 }
             }
-            // 3. Cold DB warm scan in background: wait 20s more so initial failover settles completely,
-            //    and run with bounded concurrency + 250-node cap so LTE and Dispatchers.IO are NEVER starved!
-            delay(20_000)
-            if (!isConnected() || failoverMutex.isLocked) return@launch
+            // 2. Refresh stale/empty subscriptions in background (direct-first, max 2 concurrent — never chokes active VPN!)
+            val curActive = _status.value.activeNode
+            if (settings.subAutoUpdateHours > 0 && !failoverMutex.isLocked && curActive?.alive == true) {
+                val now = System.currentTimeMillis() / 1000
+                val staleSec = settings.subAutoUpdateHours * 3600L
+                val staleIds = db.listSubscriptions()
+                    .filter { it.enabled && it.autoUpdate && (it.nodeCount == 0 || it.lastUpdated == null || now - it.lastUpdated >= staleSec) }
+                    .map { it.id }
+                    .toSet()
+                if (staleIds.isNotEmpty()) {
+                    pushLog("info", "subs", "Фоновое обновление ${staleIds.size} устаревших подписок...")
+                    runCatching { fetcher.refreshSubscriptions(staleIds, maxConcurrency = 2) }
+                }
+            }
+            // 3. Cold DB warm scan in background: only if active node is currently healthy & not failing over!
+            delay(15_000)
+            val activeNow = _status.value.activeNode
+            if (!isConnected() || failoverMutex.isLocked || activeNow == null || !activeNow.alive || activeNow.failStreak > 0) return@launch
             val now = System.currentTimeMillis() / 1000
             val freshAlive = db.countFreshAliveNodes(now - 45 * 60)
             if (settings.autoSelectEnabled && freshAlive < 5 && !selector.scanProgress.value.running) {
                 lastBgScanAtSec = now
                 bgMaintenanceJob?.cancel()
                 bgMaintenanceJob = scope.launch {
-                    pushLog("info", "selector", "Лёгкий фоновый прогрев узлов (до 250, без прерывания туннеля)...")
-                    runCatching { selector.scanAllNodes(db.loadSettings(), backgroundLimit = 250) }
+                    pushLog("info", "selector", "Лёгкий фоновый прогрев узлов (до 200, без прерывания туннеля)...")
+                    runCatching { selector.scanAllNodes(db.loadSettings(), backgroundLimit = 200) }
                     if (isConnected() && !manualChoiceActive) {
                         val curNow = _status.value.activeNode
                         if (curNow != null && (!curNow.alive || curNow.failStreak > 0) && !curNow.pinned) {
@@ -597,7 +601,7 @@ class VpnEngineController(
             _status.value = _status.value.copy(activeNode = node, backupNodes = nextBackups)
             PulseTileService.requestTileUpdate(context)
             PulseVpnService.notifyUpdate(context)
-            triggerAutoIpCheck()
+            // Skip blasting 6 concurrent IP-check sites on every automatic failover switch (avoids rate-limiting free nodes!)
             triggerAutoServiceCheck()
             Result.success(Unit)
         }
@@ -634,7 +638,14 @@ class VpnEngineController(
 
             val allPoolNodes = db.getNodesByIds(activePoolIds)
                 .filter { !it.excluded }
-                .sortedWith(compareByDescending<ProxyNode> { it.alive }.thenBy { it.score })
+                .sortedWith(
+                    compareBy<ProxyNode> {
+                        val s = db.loadSettings()
+                        if (s.autoSelect.serviceCheckEnabled && ServiceChecker.isCachedZeroServices(it.id, s.autoSelect.requiredServices)) 1 else 0
+                    }
+                        .thenByDescending { it.alive }
+                        .thenBy { it.score }
+                )
 
             if (allPoolNodes.size <= 1) {
                 return@withContext Result.failure(IllegalStateException("Нет запасных узлов в пуле"))
@@ -698,8 +709,10 @@ class VpnEngineController(
                 scope.launch {
                     val settings = db.loadSettings()
                     if (!settings.autoSelectEnabled || _status.value.activeNode?.id != active.id) return@launch
-                    db.penalizeNodeCooldown(active.id, System.currentTimeMillis() / 1000 + EOF_NODE_COOLDOWN_SEC)
-                    pushLog("warn", "keeper", "Массовые обрывы EOF/reset на ${active.name} (кулдаун 20 мин) — ищем стабильную замену...")
+                    val nowSec2 = System.currentTimeMillis() / 1000
+                    db.penalizeNodeCooldown(active.id, nowSec2 + EOF_NODE_COOLDOWN_SEC)
+                    ServiceChecker.markZeroServices(active.id, settings.autoSelect.requiredServices, nowSec2)
+                    pushLog("warn", "keeper", "Шторм ошибок/обрывов на ${active.name} (кулдаун 20 мин) — ищем стабильную замену...")
                     performVerifiedFailover(active.id, closeConnections = true, requireServicesForRecovery = true)
                 }
             }
@@ -750,6 +763,15 @@ class VpnEngineController(
                     url2 to api.testDelay(activeNode.id, url2, timeoutMs = 3_000)
                 }
 
+                // If failover/user already switched to a different node while our L0 probe was in flight, discard stale result!
+                if (_status.value.activeNode?.id != activeNode.id) {
+                    trackedId = _status.value.activeNode?.id
+                    consecutiveFails = 0
+                    slowStreak = 0
+                    recentOutcomes.clear()
+                    continue
+                }
+
                 val ok = probeRes.isSuccess
                 val ms = probeRes.getOrNull()
                 if (recentOutcomes.size >= 5) recentOutcomes.removeFirst()
@@ -784,6 +806,9 @@ class VpnEngineController(
 
                 // Trigger verified parallel failover!
                 val closingDead = !ok || recentOutcomes.count { !it } >= 3
+                if (!ok) {
+                    db.penalizeNodeCooldown(activeNode.id, System.currentTimeMillis() / 1000 + ZERO_SERVICE_COOLDOWN_SEC)
+                }
                 consecutiveFails = 0
                 slowStreak = 0
                 recentOutcomes.clear()
@@ -808,6 +833,12 @@ class VpnEngineController(
         if (!failoverMutex.tryLock()) return null
         return try {
             if (_status.value.activeNode?.id != failedActiveId) return null
+            // Immediately cancel any background scanner so failover gets 100% of the mobile LTE radio & NAT table!
+            bgMaintenanceJob?.cancel()
+            bgMaintenanceJob = null
+            if (selector.scanProgress.value.running) {
+                selector.cancelScan()
+            }
             val api = clashApi ?: return null
             val settings = db.loadSettings()
             val skippedSnap = synchronized(skippedNodeIds) { skippedNodeIds.toSet() }
@@ -883,7 +914,14 @@ class VpnEngineController(
         val nowSec = System.currentTimeMillis() / 1000
         if (nowSec - lastPoolReloadAtSec < POOL_RELOAD_COOLDOWN_SEC) return false
 
+        // Make sure background scan is stopped and failed node is penalized BEFORE rebuilding pool
+        bgMaintenanceJob?.cancel()
+        bgMaintenanceJob = null
+        if (selector.scanProgress.value.running) selector.cancelScan()
+        db.penalizeNodeCooldown(failedActiveId, nowSec + ZERO_SERVICE_COOLDOWN_SEC)
+
         val oldSet = activePoolIds.toSet()
+        val skippedSnap = synchronized(skippedNodeIds) { skippedNodeIds.toSet() }
         val newCandidates = selector.buildCandidateSet(settings, activeId = null)
             .distinctBy { it.id }
             .filter { it.id != failedActiveId }
@@ -897,21 +935,21 @@ class VpnEngineController(
         val novelNodes = newCandidates.filter { it.id !in oldSet }
         val freshAliveNovel = novelNodes.count { it.alive && (it.cooldownUntil == null || it.cooldownUntil <= nowSec) }
         if (novelNodes.size < 10 && freshAliveNovel < 3) {
-            // DB doesn't have enough fresher nodes yet: kick off a quick background scan if idle
-            if (!selector.scanProgress.value.running && nowSec - lastBgScanAtSec >= 180L) {
-                lastBgScanAtSec = nowSec
-                bgMaintenanceJob?.cancel()
-                bgMaintenanceJob = scope.launch {
-                    pushLog("info", "selector", "Пул исчерпан — запускаем быстрый поиск свежих узлов (до 200)...")
-                    runCatching { selector.scanAllNodes(db.loadSettings(), backgroundLimit = 200) }
-                }
-            }
+            // Don't spawn a heavy 200-node scanner inside a dead failover loop (it chokes LTE!).
+            // Let the user's next L0 cycle recover cleanly once network stabilizes.
             return false
         }
 
-        val nextActive = newCandidates.firstOrNull {
-            it.alive && (it.cooldownUntil == null || it.cooldownUntil <= nowSec)
-        } ?: newCandidates.first()
+        val checkServices = settings.autoSelect.serviceCheckEnabled &&
+            ServiceChecker.resolveSpecs(settings.autoSelect.requiredServices).isNotEmpty()
+        fun isGoodStart(n: ProxyNode): Boolean =
+            n.id !in skippedSnap &&
+                (n.cooldownUntil == null || n.cooldownUntil <= nowSec) &&
+                (!checkServices || !ServiceChecker.isCachedZeroServices(n.id, settings.autoSelect.requiredServices, nowSec))
+
+        val nextActive = newCandidates.firstOrNull { it.alive && isGoodStart(it) }
+            ?: newCandidates.firstOrNull { isGoodStart(it) }
+            ?: newCandidates.first()
 
         val configJson = SingBoxConfigGen.generateMainConfig(
             settings = settings,
@@ -927,7 +965,6 @@ class VpnEngineController(
         hotStandbyNodeId = null
         trafficErrorDetector.reset(nextActive.id)
 
-        val skippedSnap = synchronized(skippedNodeIds) { skippedNodeIds.toSet() }
         _status.value = _status.value.copy(
             activeNode = nextActive,
             backupNodes = pickDisplayBackups(newCandidates, nextActive.id, skippedSnap, settings),
@@ -1061,10 +1098,26 @@ class VpnEngineController(
                         val svcReport = verifyActiveServicesNow()
                         val severeServiceFail = svcReport != null && (svcReport.passedCount == 0 || svcReport.failedLabels.size >= 2)
                         if (severeServiceFail) {
-                            pushLog("warn", "selector", "На стартовой ноде ${currentActive.name} недоступны: ${svcReport!!.failedLabels.joinToString(", ")} — подбираем рабочую...")
+                            if (svcReport!!.passedCount == 0) {
+                                db.penalizeNodeCooldown(currentActive.id, System.currentTimeMillis() / 1000 + ZERO_SERVICE_COOLDOWN_SEC)
+                            }
+                            pushLog("warn", "selector", "На стартовой ноде ${currentActive.name} недоступны: ${svcReport.failedLabels.joinToString(", ")} — подбираем рабочую...")
                             val rescued = performVerifiedFailover(currentActive.id, closeConnections = true, requireServicesForRecovery = true)
                             if (rescued != null) {
                                 currentActive = rescued
+                            }
+                        } else {
+                            // Also verify >16 KB real data transfer on startup node to catch TSPU 16 KB blackholes immediately!
+                            val proxy = currentLocalProxy(initSettings)
+                            if (proxy != null && !ServiceChecker.verifyRealDataTransfer(proxy)) {
+                                val nowSec = System.currentTimeMillis() / 1000
+                                db.penalizeNodeCooldown(currentActive.id, nowSec + EOF_NODE_COOLDOWN_SEC)
+                                ServiceChecker.markZeroServices(currentActive.id, initSettings.autoSelect.requiredServices, nowSec)
+                                pushLog("warn", "keeper", "Стартовая нода ${currentActive.name} режет трафик >16 КБ (TSPU) — подбираем рабочую...")
+                                val rescued = performVerifiedFailover(currentActive.id, closeConnections = true, requireServicesForRecovery = true)
+                                if (rescued != null) {
+                                    currentActive = rescued
+                                }
                             }
                         }
                     } else if (aliveNow) {
@@ -1277,8 +1330,8 @@ class VpnEngineController(
                 // === 24/7 Autonomous Self-Healing Maintenance (NEVER restarts TUN!) ===
                 if (!settings.autoSelectEnabled || !isConnected()) continue
 
-                // 1) Scheduled background subscription refresh (uses proxy fallback, never drops VPN)
-                if (settings.subAutoUpdateHours > 0) {
+                // 1) Scheduled background subscription refresh (direct-first, max 2 concurrent, ONLY when not failing over!)
+                if (settings.subAutoUpdateHours > 0 && !failoverMutex.isLocked && active.alive) {
                     val subIntervalSec = settings.subAutoUpdateHours.coerceAtLeast(1) * 3600L
                     if (nowSec - lastBgSubRefreshAtSec >= subIntervalSec) {
                         lastBgSubRefreshAtSec = nowSec
@@ -1289,23 +1342,24 @@ class VpnEngineController(
                         if (autoIds.isNotEmpty()) {
                             scope.launch {
                                 pushLog("info", "subs", "Автопилот 24/7: фоновое обновление ${autoIds.size} подписок...")
-                                runCatching { fetcher.refreshSubscriptions(autoIds) }
+                                runCatching { fetcher.refreshSubscriptions(autoIds, maxConcurrency = 2) }
                             }
                         }
                     }
                 }
 
-                // 2) Proactive background scan when live candidates drop <= 5 OR every 90 min (zero TUN interruption)
+                // 2) Proactive background scan ONLY when active node is healthy & not failing over (never choke mobile LTE!)
                 val aliveInPool = pool.count { it.alive && !it.excluded }
+                val activeHealthyNow = active.alive && active.failStreak == 0 && !failoverMutex.isLocked
                 val lowPool = aliveInPool <= 5 && (nowSec - lastBgScanAtSec >= 15 * 60)
                 val periodicDue = (nowSec - lastBgScanAtSec >= 90 * 60)
-                if ((lowPool || periodicDue) && !selector.scanProgress.value.running) {
+                if (activeHealthyNow && (lowPool || periodicDue) && !selector.scanProgress.value.running) {
                     lastBgScanAtSec = nowSec
                     val reason = if (lowPool) "в пуле осталось мало живых ($aliveInPool)" else "плановое освежение базы"
                     bgMaintenanceJob?.cancel()
                     bgMaintenanceJob = scope.launch {
                         pushLog("info", "selector", "Автопилот 24/7: лёгкий фоновый скан ($reason)...")
-                        val scanRes = runCatching { selector.scanAllNodes(db.loadSettings(), backgroundLimit = 300) }.getOrNull()
+                        val scanRes = runCatching { selector.scanAllNodes(db.loadSettings(), backgroundLimit = 200) }.getOrNull()
                         if (scanRes != null && isConnected() && !manualChoiceActive) {
                             val curNow = _status.value.activeNode
                             if (curNow != null && (!curNow.alive || curNow.failStreak > 0) && !curNow.pinned) {
@@ -1361,17 +1415,33 @@ class VpnEngineController(
         serviceCheckJob?.cancel()
         serviceCheckJob = scope.launch {
             val settings = db.loadSettings()
-            val activeId = _status.value.activeNode?.id
-            if (activeId != null && settings.autoSelect.serviceCheckEnabled) {
+            val activeNode = _status.value.activeNode ?: return@launch
+            val activeId = activeNode.id
+            if (settings.autoSelect.serviceCheckEnabled) {
                 val nowSec = System.currentTimeMillis() / 1000
                 val cached = ServiceChecker.getCachedReport(activeId, settings.autoSelect.requiredServices, nowSec)
                 if (cached != null && nowSec - cached.checkedAtSec < 30) {
                     _serviceReport.value = cached
-                    return@launch
+                } else {
+                    delay(1800)
+                    verifyActiveServicesNow()
                 }
             }
-            delay(1800)
-            verifyActiveServicesNow()
+            // TSPU 16 KB blackhole check right after switching: catches servers that pass tiny 400B 204
+            // probes but silently blackhole real traffic >16 KB (common on Russian mobile LTE!)
+            delay(1200)
+            if (!isConnected() || _status.value.activeNode?.id != activeId) return@launch
+            if (settings.autoSelectEnabled && !manualChoiceActive && !activeNode.pinned) {
+                val proxy = currentLocalProxy(settings) ?: return@launch
+                val dataOk = ServiceChecker.verifyRealDataTransfer(proxy)
+                if (!dataOk && isConnected() && _status.value.activeNode?.id == activeId) {
+                    val nowSec = System.currentTimeMillis() / 1000
+                    db.penalizeNodeCooldown(activeId, nowSec + EOF_NODE_COOLDOWN_SEC)
+                    ServiceChecker.markZeroServices(activeId, settings.autoSelect.requiredServices, nowSec)
+                    pushLog("warn", "keeper", "Узел ${activeNode.name} режет трафик >16 КБ (TSPU/таймаут) — кулдаун 20 мин и смена...")
+                    performVerifiedFailover(activeId, closeConnections = true, requireServicesForRecovery = true)
+                }
+            }
         }
     }
 
@@ -1398,7 +1468,8 @@ class VpnEngineController(
     fun triggerAutoIpCheck() {
         ipCheckJob?.cancel()
         ipCheckJob = scope.launch {
-            delay(2500)
+            delay(10_000)
+            if (!isConnected() || failoverMutex.isLocked) return@launch
             runMultiIpCheckNow()
         }
     }
