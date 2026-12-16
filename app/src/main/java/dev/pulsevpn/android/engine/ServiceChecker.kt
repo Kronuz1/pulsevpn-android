@@ -98,6 +98,26 @@ object ServiceChecker {
         return rep.results.isNotEmpty() && rep.passedCount == 0
     }
 
+    /**
+     * Returns true when [nodeId] has a fresh cached passing service report (allOk or >= 50% services OK).
+     */
+    fun isCachedPassingServices(nodeId: String, requiredIds: List<String>, nowSec: Long = System.currentTimeMillis() / 1000): Boolean {
+        val rep = getCachedReport(nodeId, requiredIds, nowSec) ?: return false
+        return rep.results.isNotEmpty() && (rep.allOk || rep.passedCount * 2 >= rep.results.size)
+    }
+
+    /**
+     * Snapshot of node IDs with fresh passing service reports (for zero-cost subscription health ranking).
+     */
+    fun getCachedPassingNodeIds(requiredIds: List<String>, nowSec: Long = System.currentTimeMillis() / 1000): Set<String> {
+        if (requiredIds.isEmpty()) return emptySet()
+        val out = HashSet<String>()
+        for ((id, _) in cache) {
+            if (isCachedPassingServices(id, requiredIds, nowSec)) out.add(id)
+        }
+        return out
+    }
+
     internal fun putCachedReportForTest(report: NodeServiceReport) {
         cache[report.nodeId] = report
     }

@@ -356,6 +356,23 @@ class PulseDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_VE
         return writableDatabase.update("nodes", cv, "cooldown_until IS NOT NULL OR fail_streak > 0", null)
     }
 
+    /**
+     * Places a problematic node (e.g. EOF storm or 0/N bank relay) into temporary cooldown
+     * so instant connect, pool building, and Wave 1 failover avoid returning to it in a loop.
+     */
+    @Synchronized
+    fun penalizeNodeCooldown(nodeId: String, cooldownUntilSec: Long) {
+        writableDatabase.execSQL(
+            """
+            UPDATE nodes
+            SET cooldown_until = MAX(COALESCE(cooldown_until, 0), ?),
+                fail_streak = MAX(fail_streak, 2)
+            WHERE id = ?
+            """.trimIndent(),
+            arrayOf(cooldownUntilSec, nodeId)
+        )
+    }
+
     @Synchronized
     fun deleteDeadNodes(): Int {
         return writableDatabase.delete("nodes", "alive = 0 AND last_tested IS NOT NULL AND pinned = 0", null)

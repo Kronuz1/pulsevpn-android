@@ -92,8 +92,8 @@ class ActiveErrorBurstDetector(
             eofErrors.clear()
         }
         val cutoff = nowMs - windowMs
-        while (allErrors.isNotEmpty() && allErrors.peekFirst() < cutoff) allErrors.removeFirst()
-        while (eofErrors.isNotEmpty() && eofErrors.peekFirst() < cutoff) eofErrors.removeFirst()
+        while (allErrors.isNotEmpty() && (allErrors.peekFirst() ?: Long.MAX_VALUE) < cutoff) allErrors.removeFirst()
+        while (eofErrors.isNotEmpty() && (eofErrors.peekFirst() ?: Long.MAX_VALUE) < cutoff) eofErrors.removeFirst()
 
         allErrors.addLast(nowMs)
         if (isEof) eofErrors.addLast(nowMs)
@@ -127,6 +127,10 @@ class VpnEngineController(
         private const val L0_POST_SWITCH_GRACE_SEC = 9L
         private const val L0_PROBE_TIMEOUT_MS = 3_500
         private const val L0_SLOW_LATENCY_MS = 1_800
+        private const val STANDBY_WARM_INTERVAL_SEC = 150L
+        private const val POOL_RELOAD_COOLDOWN_SEC = 180L
+        private const val EOF_NODE_COOLDOWN_SEC = 20 * 60L
+        private const val ZERO_SERVICE_COOLDOWN_SEC = 15 * 60L
     }
 
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -185,6 +189,8 @@ class VpnEngineController(
     @Volatile private var lastBgSubRefreshAtSec: Long = 0L
     @Volatile private var lastFullPoolCheckSec: Long = 0L
     @Volatile private var lastSwitchAtSec: Long = 0L
+    @Volatile private var lastPoolReloadAtSec: Long = 0L
+    @Volatile private var hotStandbyNodeId: String? = null
     private val jsonCodec = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
 
     fun pushLog(level: String, source: String, message: String) {
@@ -469,10 +475,12 @@ class VpnEngineController(
         val nowSec = System.currentTimeMillis() / 1000
         // Keep lastSwitchAtSec = 0 so initial pool probe can immediately upgrade from a cold/slow first node!
         lastSwitchAtSec = 0L
+        hotStandbyNodeId = null
+        trafficErrorDetector.reset(_status.value.activeNode?.id)
         val cur = _status.value
         _status.value = cur.copy(
             state = ConnectionState.CONNECTED,
-            connectedSince = nowSec,
+            connectedSince = cur.connectedSince ?: nowSec,
             lastError = null
         )
         PulseTileService.requestTileUpdate(context)
@@ -514,6 +522,8 @@ class VpnEngineController(
         bgMaintenanceJob = null
         clashApi = null
         manualChoiceActive = false
+        hotStandbyNodeId = null
+        trafficErrorDetector.reset()
         selector.resetSwitchStreak()
         ServiceChecker.invalidate()
         _serviceReport.value = null
@@ -571,6 +581,7 @@ class VpnEngineController(
             api.selectProxy(SingBoxConfigGen.PROXY_GROUP_TAG, node.id).onFailure { return@withContext Result.failure(it) }
             if (closeConnections) api.closeAllConnections()
             lastSwitchAtSec = System.currentTimeMillis() / 1000
+            if (hotStandbyNodeId == node.id) hotStandbyNodeId = null
             trafficErrorDetector.reset(node.id)
             val settings = db.loadSettings()
             val isKnownZeroSvc = settings.autoSelect.serviceCheckEnabled &&
@@ -609,7 +620,8 @@ class VpnEngineController(
                     poolIds = activePoolIds,
                     failedActiveId = curId,
                     preferredBackups = _status.value.backupNodes,
-                    skippedIds = skippedSnap
+                    skippedIds = skippedSnap,
+                    hotStandbyId = hotStandbyNodeId
                 )
                 if (updatedPool.isNotEmpty()) {
                     refreshPoolSummary(updatedPool)
@@ -686,7 +698,8 @@ class VpnEngineController(
                 scope.launch {
                     val settings = db.loadSettings()
                     if (!settings.autoSelectEnabled || _status.value.activeNode?.id != active.id) return@launch
-                    pushLog("warn", "keeper", "Массовые обрывы EOF/reset на ${active.name} — ищем стабильную замену...")
+                    db.penalizeNodeCooldown(active.id, System.currentTimeMillis() / 1000 + EOF_NODE_COOLDOWN_SEC)
+                    pushLog("warn", "keeper", "Массовые обрывы EOF/reset на ${active.name} (кулдаун 20 мин) — ищем стабильную замену...")
                     performVerifiedFailover(active.id, closeConnections = true, requireServicesForRecovery = true)
                 }
             }
@@ -805,7 +818,8 @@ class VpnEngineController(
                 poolIds = activePoolIds,
                 failedActiveId = failedActiveId,
                 preferredBackups = _status.value.backupNodes,
-                skippedIds = skippedSnap
+                skippedIds = skippedSnap,
+                hotStandbyId = hotStandbyNodeId
             )
             if (updatedPool.isNotEmpty()) {
                 refreshPoolSummary(updatedPool)
@@ -847,12 +861,80 @@ class VpnEngineController(
                         }
                     }
                 }
-                pushLog("error", "keeper", "Ни один из проверенных резервов не ответил — проверьте интернет или обновите подписки")
+                // All 250 in-config candidates are exhausted: try seamless make-before-break reload
+                // with fresher nodes from SQLite (zero TUN drop, 0% battery overhead when pool is healthy)
+                if (!tryReloadExhaustedPool(settings, failedActiveId)) {
+                    pushLog("error", "keeper", "Ни один из проверенных резервов не ответил — проверьте интернет или обновите подписки")
+                }
             }
             null
         } finally {
             failoverMutex.unlock()
         }
+    }
+
+    /**
+     * When all 250 outbounds inside the running config.json are exhausted, rebuilds config.json
+     * from fresher DB candidates (populated by background scans/sub refreshes) and triggers
+     * make-before-break kernel reload via PulseVpnService.reloadPool().
+     */
+    private suspend fun tryReloadExhaustedPool(settings: AppSettings, failedActiveId: String): Boolean {
+        if (!isConnected() || !settings.autoSelectEnabled || manualChoiceActive) return false
+        val nowSec = System.currentTimeMillis() / 1000
+        if (nowSec - lastPoolReloadAtSec < POOL_RELOAD_COOLDOWN_SEC) return false
+
+        val oldSet = activePoolIds.toSet()
+        val newCandidates = selector.buildCandidateSet(settings, activeId = null)
+            .distinctBy { it.id }
+            .filter { it.id != failedActiveId }
+            .filter {
+                runCatching {
+                    SingBoxConfigGen.sanitizeAndValidateOutbound(org.json.JSONObject(it.singboxOutboundJson)) != null
+                }.getOrDefault(false)
+            }
+        if (newCandidates.isEmpty()) return false
+
+        val novelNodes = newCandidates.filter { it.id !in oldSet }
+        val freshAliveNovel = novelNodes.count { it.alive && (it.cooldownUntil == null || it.cooldownUntil <= nowSec) }
+        if (novelNodes.size < 10 && freshAliveNovel < 3) {
+            // DB doesn't have enough fresher nodes yet: kick off a quick background scan if idle
+            if (!selector.scanProgress.value.running && nowSec - lastBgScanAtSec >= 180L) {
+                lastBgScanAtSec = nowSec
+                bgMaintenanceJob?.cancel()
+                bgMaintenanceJob = scope.launch {
+                    pushLog("info", "selector", "Пул исчерпан — запускаем быстрый поиск свежих узлов (до 200)...")
+                    runCatching { selector.scanAllNodes(db.loadSettings(), backgroundLimit = 200) }
+                }
+            }
+            return false
+        }
+
+        val nextActive = newCandidates.firstOrNull {
+            it.alive && (it.cooldownUntil == null || it.cooldownUntil <= nowSec)
+        } ?: newCandidates.first()
+
+        val configJson = SingBoxConfigGen.generateMainConfig(
+            settings = settings,
+            poolNodes = newCandidates,
+            activeNodeId = nextActive.id,
+            rulesetsDir = rulesetsDir,
+            runtimeDir = runtimeDir
+        )
+        _lastConfigJson.value = configJson
+        File(runtimeDir, "config.json").writeTextAtomically(configJson)
+        activePoolIds = newCandidates.map { it.id }
+        lastPoolReloadAtSec = nowSec
+        hotStandbyNodeId = null
+        trafficErrorDetector.reset(nextActive.id)
+
+        val skippedSnap = synchronized(skippedNodeIds) { skippedNodeIds.toSet() }
+        _status.value = _status.value.copy(
+            activeNode = nextActive,
+            backupNodes = pickDisplayBackups(newCandidates, nextActive.id, skippedSnap, settings),
+            poolCount = newCandidates.size
+        )
+        pushLog("warn", "keeper", "Пул из ${oldSet.size} узлов исчерпан — тихая подгрузка ${novelNodes.size} свежих узлов без обрыва VPN...")
+        return PulseVpnService.reloadPool(context)
     }
 
     private suspend fun rescueExhaustedPoolInPlace(failedActiveId: String) {
@@ -1024,6 +1106,7 @@ class VpnEngineController(
 
             var monitorCycle = 0
             var consecutiveServiceFails = 0
+            var lastStandbyWarmSec = 0L
             while (isConnected()) {
                 val settings = db.loadSettings()
                 val intervalMs = settings.autoSelect.checkIntervalSecs.coerceIn(10, 300) * 1000L
@@ -1140,12 +1223,52 @@ class VpnEngineController(
                             pushLog("warn", "selector", "Сервисы на ${active.name}: не отвечают ${rep.failedLabels.joinToString(", ")} ($consecutiveServiceFails/$neededFails)")
                             if (settings.autoSelectEnabled && !manualChoiceActive && !active.pinned && consecutiveServiceFails >= neededFails) {
                                 consecutiveServiceFails = 0
+                                if (rep.passedCount == 0) {
+                                    db.penalizeNodeCooldown(active.id, System.currentTimeMillis() / 1000 + ZERO_SERVICE_COOLDOWN_SEC)
+                                }
                                 val rescued = performVerifiedFailover(
                                     active.id,
                                     closeConnections = true,
                                     requireServicesForRecovery = true
                                 )
                                 if (rescued != null) switchedThisCycle = true
+                            }
+                        }
+                    }
+                }
+
+                // Battery-friendly Hot-Standby Warming (screen ON only, max 1 backup every 2.5 min,
+                // piggybacked on the existing monitor cycle so LTE radio never wakes up extra times!)
+                if (!switchedThisCycle && servicesEnabled && isScreenOn && settings.autoSelectEnabled) {
+                    val curStandby = hotStandbyNodeId
+                    val curStandbyFresh = curStandby != null &&
+                        curStandby != active.id &&
+                        curStandby in activePoolIds &&
+                        ServiceChecker.isCachedPassingServices(curStandby, settings.autoSelect.requiredServices, nowSec)
+                    if (!curStandbyFresh && nowSec - lastStandbyWarmSec >= STANDBY_WARM_INTERVAL_SEC) {
+                        val candidate = _status.value.backupNodes.firstOrNull {
+                            it.id != active.id &&
+                                it.alive &&
+                                !it.excluded &&
+                                it.id !in skippedSnap &&
+                                !ServiceChecker.isCachedZeroServices(it.id, settings.autoSelect.requiredServices, nowSec)
+                        }
+                        if (candidate != null) {
+                            lastStandbyWarmSec = nowSec
+                            val standbyRep = runCatching {
+                                ServiceChecker.checkNodeViaClashApi(
+                                    api = api,
+                                    nodeId = candidate.id,
+                                    serviceIds = settings.autoSelect.requiredServices,
+                                    useCache = true
+                                )
+                            }.getOrNull()
+                            if (standbyRep != null && standbyRep.results.isNotEmpty()) {
+                                if (standbyRep.allOk || standbyRep.passedCount * 2 >= standbyRep.results.size) {
+                                    hotStandbyNodeId = candidate.id
+                                } else if (standbyRep.passedCount == 0) {
+                                    db.penalizeNodeCooldown(candidate.id, nowSec + ZERO_SERVICE_COOLDOWN_SEC)
+                                }
                             }
                         }
                     }

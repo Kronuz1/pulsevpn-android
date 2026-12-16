@@ -46,6 +46,7 @@ class PulseVpnService : VpnService() {
         const val ACTION_STOP = "dev.pulsevpn.android.STOP"
         const val ACTION_NEXT_NODE = "dev.pulsevpn.android.NEXT_NODE"
         const val ACTION_UPDATE_NOTIF = "dev.pulsevpn.android.UPDATE_NOTIF"
+        const val ACTION_RELOAD_POOL = "dev.pulsevpn.android.RELOAD_POOL"
         const val EXTRA_EXCLUDED_PKGS = "excluded_pkgs"
         const val EXTRA_ALLOWED_PKGS = "allowed_pkgs"
         const val EXTRA_APP_TUNNEL_MODE = "app_tunnel_mode"
@@ -61,6 +62,17 @@ class PulseVpnService : VpnService() {
                 })
             }
         }
+
+        /**
+         * Seamlessly reloads sing-box with a freshly rebuilt 250-node config.json while keeping
+         * the existing foreground VPN service & Kill Switch active (works safely from background).
+         */
+        fun reloadPool(context: Context): Boolean = runCatching {
+            context.startService(Intent(context, PulseVpnService::class.java).apply {
+                action = ACTION_RELOAD_POOL
+            })
+            true
+        }.getOrDefault(false)
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -75,6 +87,10 @@ class PulseVpnService : VpnService() {
     @Volatile private var crashRestarts: Int = 0
     @Volatile private var lastNotifAtMs: Long = 0L
     @Volatile private var lastNotifSignature: String = ""
+    @Volatile private var lastAppSplitEnabled: Boolean = true
+    @Volatile private var lastAppTunnelMode: String = "BYPASS_SELECTED"
+    @Volatile private var lastExcludedPkgs: List<String> = emptyList()
+    @Volatile private var lastAllowedPkgs: List<String> = emptyList()
 
     private val controller get() = (application as PulseApp).controller
 
@@ -104,11 +120,33 @@ class PulseVpnService : VpnService() {
                 if (tunInterface != null) updateNotification(force = true)
                 return START_STICKY
             }
+            ACTION_RELOAD_POOL -> {
+                if (tunInterface != null && !stoppingByUser) {
+                    crashRestarts = 0
+                    val prev = startJob
+                    startJob = scope.launch {
+                        prev?.cancel()
+                        prev?.join()
+                        startVpnInternal(
+                            appSplitEnabled = lastAppSplitEnabled,
+                            appTunnelMode = lastAppTunnelMode,
+                            excludedPackages = lastExcludedPkgs,
+                            allowedPackages = lastAllowedPkgs,
+                            isRestart = true
+                        )
+                    }
+                }
+                return START_STICKY
+            }
             ACTION_START -> {
                 val excluded = intent.getStringArrayListExtra(EXTRA_EXCLUDED_PKGS) ?: arrayListOf()
                 val allowed = intent.getStringArrayListExtra(EXTRA_ALLOWED_PKGS) ?: arrayListOf()
                 val mode = intent.getStringExtra(EXTRA_APP_TUNNEL_MODE) ?: "BYPASS_SELECTED"
                 val appSplit = intent.getBooleanExtra(EXTRA_APP_SPLIT_ENABLED, true)
+                lastAppSplitEnabled = appSplit
+                lastAppTunnelMode = mode
+                lastExcludedPkgs = excluded
+                lastAllowedPkgs = allowed
                 stoppingByUser = false
                 crashRestarts = 0
                 startForegroundCompat(buildNotification("Подключение...", ""))

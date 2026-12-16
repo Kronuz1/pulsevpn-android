@@ -364,4 +364,53 @@ class AutoSelectorTest {
         }
         assertEquals(1, failoverHits)
     }
+
+    @Test
+    fun `computeSubscriptionHealth ranks working 3-of-3 subscriptions above dead and 0-of-3 bank-relay subs`() {
+        val now = 10_000L
+        val goodNodes = listOf(
+            node("g1", alive = true, lastTested = now - 60).copy(subscriptionId = "sub_good"),
+            node("g2", alive = true, lastTested = now - 120).copy(subscriptionId = "sub_good"),
+            node("g3", alive = false, lastTested = now - 120).copy(subscriptionId = "sub_good")
+        )
+        val deadNodes = (1..10).map { i ->
+            node("d$i", alive = false, lastTested = now - 60).copy(subscriptionId = "sub_dead")
+        }
+        val bankNodes = listOf(
+            node("b1", alive = true, lastTested = now - 30).copy(subscriptionId = "sub_bank")
+        )
+        val freshUntested = listOf(
+            node("u1", alive = false, lastTested = null).copy(subscriptionId = "sub_new")
+        )
+
+        val health = AutoSelector.computeSubscriptionHealth(
+            nodes = goodNodes + deadNodes + bankNodes + freshUntested,
+            nowSec = now,
+            passingServiceNodeIds = setOf("g1"),
+            zeroServiceNodeIds = setOf("b1")
+        )
+        assertTrue(health["sub_good"]!! > health["sub_bank"]!!)
+        assertTrue(health["sub_good"]!! > health["sub_new"]!!)
+        assertTrue(health["sub_new"]!! > health["sub_dead"]!!)
+    }
+
+    @Test
+    fun `ServiceChecker isCachedPassingServices recognizes majority-OK hot standby reports`() {
+        ServiceChecker.invalidate()
+        val req = listOf("youtube", "telegram", "tiktok")
+        val hotStandby = dev.pulsevpn.android.model.NodeServiceReport(
+            nodeId = "n_standby",
+            results = listOf(
+                dev.pulsevpn.android.model.ServiceProbeResult("youtube", "YouTube", true, 140),
+                dev.pulsevpn.android.model.ServiceProbeResult("telegram", "Telegram", true, 120),
+                dev.pulsevpn.android.model.ServiceProbeResult("tiktok", "TikTok", false)
+            ),
+            checkedAtSec = 2_000L
+        )
+        ServiceChecker.putCachedReportForTest(hotStandby)
+        assertTrue(ServiceChecker.isCachedPassingServices("n_standby", req, nowSec = 2_100L))
+        assertTrue("n_standby" in ServiceChecker.getCachedPassingNodeIds(req, nowSec = 2_100L))
+        assertFalse(ServiceChecker.isCachedPassingServices("n_standby", req, nowSec = 2_250L))
+        ServiceChecker.invalidate()
+    }
 }

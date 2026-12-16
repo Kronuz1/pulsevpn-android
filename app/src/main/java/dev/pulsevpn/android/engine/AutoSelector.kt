@@ -196,6 +196,36 @@ class AutoSelector(
         }
 
         /**
+         * Computes a lightweight [0.0..1.5] survivability score per subscription from existing DB metrics
+         * and cached service checks (ZERO extra network calls). Prioritizes subscriptions that actually
+         * yield fresh working nodes across 20+ messy public subscriptions.
+         */
+        fun computeSubscriptionHealth(
+            nodes: List<ProxyNode>,
+            nowSec: Long,
+            passingServiceNodeIds: Set<String> = emptySet(),
+            zeroServiceNodeIds: Set<String> = emptySet()
+        ): Map<String, Float> {
+            if (nodes.isEmpty()) return emptyMap()
+            val bySub = nodes.groupBy { it.subscriptionId }
+            val out = HashMap<String, Float>(bySub.size)
+            for ((subId, list) in bySub) {
+                val tested = list.count { it.lastTested != null }
+                val alive = list.count { it.alive && (it.cooldownUntil == null || it.cooldownUntil <= nowSec) }
+                val freshAlive = list.count {
+                    it.alive && it.lastTested != null && (nowSec - it.lastTested) <= 30 * 60
+                }
+                // Smoothed Laplace survival rate so brand-new untested subs stay neutral (~0.25)
+                var health = (alive + 0.5f) / (tested + 2.0f)
+                if (freshAlive > 0) health += 0.25f
+                if (list.any { it.id in passingServiceNodeIds }) health += 0.45f
+                if (list.isNotEmpty() && list.all { it.id in zeroServiceNodeIds }) health -= 0.35f
+                out[subId] = health.coerceIn(0f, 1.5f)
+            }
+            return out
+        }
+
+        /**
          * Pure instant candidate selection (zero network, <= 5ms) for instant connect.
          */
         fun pickInstantCandidateFromList(
@@ -242,14 +272,11 @@ class AutoSelector(
      */
     fun buildCandidateSet(settings: AppSettings, activeId: String?): List<ProxyNode> {
         val limit = settings.autoSelect.candidatePoolSize.coerceIn(50, 400)
-        val maxPerSub = (limit / 6).coerceAtLeast(8)
+        val maxPerSub = (limit / 5).coerceAtLeast(10)
         val preferredSet = settings.autoSelect.preferredCountries.map { it.uppercase() }.toSet()
-
-        fun effectiveScore(n: ProxyNode): Float {
-            val cc = n.countryCode?.uppercase()
-            val prefBonus = if (preferredSet.isNotEmpty() && cc != null && cc in preferredSet) -120f else 0f
-            return n.score + prefBonus
-        }
+        val nowSec = System.currentTimeMillis() / 1000
+        val checkServices = settings.autoSelect.serviceCheckEnabled &&
+            ServiceChecker.resolveSpecs(settings.autoSelect.requiredServices).isNotEmpty()
 
         val all = db.listNodes(onlyEnabledSubs = true).filter {
             it.id == activeId || !Parsers.isExcludedOrInfoNode(
@@ -258,9 +285,27 @@ class AutoSelector(
                 settings.autoSelect.excludedCountries
             )
         }
+        val passingIds = if (checkServices) {
+            ServiceChecker.getCachedPassingNodeIds(settings.autoSelect.requiredServices, nowSec)
+        } else emptySet()
+        val zeroIds = if (checkServices) {
+            all.filter { ServiceChecker.isCachedZeroServices(it.id, settings.autoSelect.requiredServices, nowSec) }
+                .mapTo(HashSet()) { it.id }
+        } else emptySet()
+        val subHealth = computeSubscriptionHealth(all, nowSec, passingIds, zeroIds)
+
+        fun effectiveScore(n: ProxyNode): Float {
+            val cc = n.countryCode?.uppercase()
+            val prefBonus = if (preferredSet.isNotEmpty() && cc != null && cc in preferredSet) -120f else 0f
+            val healthBonus = -(subHealth[n.subscriptionId] ?: 0.25f) * 160f
+            val zeroPenalty = if (n.id in zeroIds) 2500f else 0f
+            return n.score + prefBonus + healthBonus + zeroPenalty
+        }
+
         val ordered = all.sortedWith(
             compareByDescending<ProxyNode> { it.id == activeId }
                 .thenByDescending { it.pinned }
+                .thenBy { it.cooldownUntil != null && it.cooldownUntil > nowSec }
                 .thenByDescending { it.alive }
                 .thenBy { effectiveScore(it) }
         )
@@ -756,7 +801,8 @@ class AutoSelector(
         poolIds: List<String>,
         failedActiveId: String,
         preferredBackups: List<ProxyNode>,
-        skippedIds: Set<String>
+        skippedIds: Set<String>,
+        hotStandbyId: String? = null
     ): Pair<ProxyNode?, List<ProxyNode>> = withContext(Dispatchers.IO) {
         val allNodes = db.getNodesByIds(poolIds).filter { !it.excluded && it.id != failedActiveId }
         if (allNodes.isEmpty()) return@withContext (null to emptyList())
@@ -764,6 +810,8 @@ class AutoSelector(
         val checkServices = settings.autoSelect.serviceCheckEnabled &&
             ServiceChecker.resolveSpecs(settings.autoSelect.requiredServices).isNotEmpty()
         val now = System.currentTimeMillis() / 1000
+        val url1 = normalizeProbeUrl(settings.autoSelect.testUrl)
+        val cooldownSecs = settings.autoSelect.cooldownMins * 60L
         val zeroServiceIds = if (checkServices) {
             allNodes.filter {
                 ServiceChecker.isCachedZeroServices(it.id, settings.autoSelect.requiredServices, now)
@@ -771,34 +819,75 @@ class AutoSelector(
         } else {
             emptySet()
         }
+        val passingServiceIds = if (checkServices) {
+            ServiceChecker.getCachedPassingNodeIds(settings.autoSelect.requiredServices, now)
+        } else {
+            emptySet()
+        }
+        val subHealth = computeSubscriptionHealth(allNodes, now, passingServiceIds, zeroServiceIds)
 
         val byId = allNodes.associateBy { it.id }
+        val updatedMap = byId.toMutableMap()
+
+        // 0) Sub-second Hot-Standby Fast-Path: if our pre-warmed backup has a fresh passing service report
+        //    and responds right now (<1.8s), switch immediately without running a 12-node wave scan!
+        if (hotStandbyId != null &&
+            hotStandbyId != failedActiveId &&
+            hotStandbyId in byId &&
+            hotStandbyId !in skippedIds &&
+            hotStandbyId !in zeroServiceIds
+        ) {
+            val standbyNode = byId[hotStandbyId]!!
+            val hasFreshPassingSvc = !checkServices ||
+                ServiceChecker.isCachedPassingServices(hotStandbyId, settings.autoSelect.requiredServices, now)
+            if (hasFreshPassingSvc) {
+                val quickRes = api.testDelay(hotStandbyId, url1, 1800)
+                val ok = quickRes.isSuccess
+                val ms = quickRes.getOrNull()
+                probeRecorder?.record(hotStandbyId, url1, ok, ms, "L0_hot_standby")
+                val stats = metricsStore.record(hotStandbyId, ok, ms)
+                val u = buildStatsUpdate(standbyNode, stats, ok, ms, settings.autoSelect.failoverThreshold, cooldownSecs, now)
+                db.saveNodeStats(u)
+                val nextStandby = applyUpdateToNode(standbyNode, u)
+                updatedMap[hotStandbyId] = nextStandby
+                if (ok) {
+                    val sortedAll = updatedMap.values.sortedWith(compareByDescending<ProxyNode> { it.alive }.thenBy { it.score })
+                    onLog("info", "selector", "Мгновенный горячий резерв → ${nextStandby.name} (${ms ?: 0} ms)")
+                    return@withContext (nextStandby to sortedAll)
+                }
+            }
+        }
+
         val ordered = LinkedHashSet<String>()
 
-        // 1) Preferred live backups first (non-skipped, non-0/3 service relays)
+        // 1) Preferred live backups first (non-skipped, non-cooldown, non-0/3 service relays)
         preferredBackups
             .filter {
                 it.id != failedActiveId &&
                     !it.excluded &&
                     it.id !in skippedIds &&
                     it.id !in zeroServiceIds &&
+                    (it.cooldownUntil == null || it.cooldownUntil <= now) &&
                     it.id in byId
             }
             .forEach { ordered.add(it.id) }
 
-        // 2) Remaining nodes interleaved round-robin across subscriptions,
-        //    prioritizing subscriptions that already have working/alive nodes (e.g. cascade/RU-relay subs)
-        //    while pushing known 0/3 service nodes (like RU bank-only relays) to the very end!
+        // 2) Remaining non-cooldown nodes interleaved round-robin across subscriptions,
+        //    ordered by live subscription survivability health (working/3-of-3 subs first!)
         val bySub = allNodes
-            .filter { it.id !in zeroServiceIds }
-            .sortedWith(compareByDescending<ProxyNode> { it.alive }.thenBy { it.score })
-            .groupBy { it.subscriptionId }
-            .values
+            .filter { it.id !in zeroServiceIds && (it.cooldownUntil == null || it.cooldownUntil <= now) }
             .sortedWith(
-                compareByDescending<List<ProxyNode>> { grp -> grp.count { it.alive } }
-                    .thenBy { grp -> grp.minOfOrNull { it.score } ?: Float.MAX_VALUE }
+                compareByDescending<ProxyNode> { it.id in passingServiceIds }
+                    .thenByDescending { it.alive }
+                    .thenBy { it.score }
             )
-            .map { ArrayDeque(it) }
+            .groupBy { it.subscriptionId }
+            .entries
+            .sortedWith(
+                compareByDescending<Map.Entry<String, List<ProxyNode>>> { subHealth[it.key] ?: 0f }
+                    .thenBy { entry -> entry.value.minOfOrNull { it.score } ?: Float.MAX_VALUE }
+            )
+            .map { ArrayDeque(it.value) }
         var added = true
         while (added) {
             added = false
@@ -810,16 +899,14 @@ class AutoSelector(
                 }
             }
         }
-        // 3) Skipped nodes as fallback, and known 0/3 service nodes as absolute last resort
+        // 3) Cooldown & skipped nodes as fallback, and known 0/3 service nodes as absolute last resort
+        allNodes.filter { it.id !in zeroServiceIds && it.id !in ordered && it.id !in skippedIds }.forEach { ordered.add(it.id) }
         allNodes.filter { it.id in skippedIds && it.id !in zeroServiceIds }.forEach { ordered.add(it.id) }
         allNodes.filter { it.id in zeroServiceIds }.forEach { ordered.add(it.id) }
 
         val candidateQueue = ordered.toList()
         val waves = listOf(0 until 12, 12 until 36, 36 until 68)
-        val url1 = normalizeProbeUrl(settings.autoSelect.testUrl)
         val startedAtMs = System.currentTimeMillis()
-        val cooldownSecs = settings.autoSelect.cooldownMins * 60L
-        val updatedMap = byId.toMutableMap()
 
         var bestPartialWinner: Pair<ProxyNode, dev.pulsevpn.android.model.NodeServiceReport>? = null
 
