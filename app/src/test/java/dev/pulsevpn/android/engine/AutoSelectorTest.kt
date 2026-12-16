@@ -301,4 +301,67 @@ class AutoSelectorTest {
             .put("uuid", "11111111-1111-1111-1111-111111111111")
         assertNotNull(SingBoxConfigGen.sanitizeAndValidateOutbound(good))
     }
+
+    @Test
+    fun `ServiceChecker isCachedZeroServices detects 0-of-N bank relay nodes with extended penalty TTL`() {
+        ServiceChecker.invalidate()
+        val req = listOf("youtube", "telegram", "tiktok")
+        val bankRelay = dev.pulsevpn.android.model.NodeServiceReport(
+            nodeId = "n_bank_relay",
+            results = listOf(
+                dev.pulsevpn.android.model.ServiceProbeResult("youtube", "YouTube", false),
+                dev.pulsevpn.android.model.ServiceProbeResult("telegram", "Telegram", false),
+                dev.pulsevpn.android.model.ServiceProbeResult("tiktok", "TikTok", false)
+            ),
+            checkedAtSec = 1_000L
+        )
+        val okNode = dev.pulsevpn.android.model.NodeServiceReport(
+            nodeId = "n_ok_node",
+            results = listOf(
+                dev.pulsevpn.android.model.ServiceProbeResult("youtube", "YouTube", true, 120),
+                dev.pulsevpn.android.model.ServiceProbeResult("telegram", "Telegram", false),
+                dev.pulsevpn.android.model.ServiceProbeResult("tiktok", "TikTok", false)
+            ),
+            checkedAtSec = 1_000L
+        )
+        ServiceChecker.putCachedReportForTest(bankRelay)
+        ServiceChecker.putCachedReportForTest(okNode)
+
+        assertTrue(ServiceChecker.isCachedZeroServices("n_bank_relay", req, nowSec = 1_250L))
+        assertFalse(ServiceChecker.isCachedZeroServices("n_bank_relay", req, nowSec = 1_350L))
+        assertFalse(ServiceChecker.isCachedZeroServices("n_ok_node", req, nowSec = 1_050L))
+        ServiceChecker.invalidate()
+    }
+
+    @Test
+    fun `ActiveErrorBurstDetector wakes L0 on timeout bursts, triggers failover on EOF storm, and ignores switch teardown`() {
+        val det = ActiveErrorBurstDetector(windowMs = 15_000L, wakeThreshold = 5, eofFailoverThreshold = 8)
+        val closedLine = "connection: open connection to a.com:443 using outbound/vless[n_act]: read tcp 10.0.0.1->1.2.3.4: use of closed network connection"
+        val cancelLine = "connection: listen packet connection using outbound/vless[n_act]: context canceled"
+        val otherNodeLine = "connection: open connection to a.com:443 using outbound/vless[n_other]: EOF"
+        val timeoutLine = "connection: open connection to instagram.com:443 using outbound/vless[n_act]: context deadline exceeded"
+        val eofLine = "connection: open connection to instagram.com:443 using outbound/vless[n_act]: EOF"
+
+        // Switch teardown / other nodes never trigger
+        repeat(10) { i ->
+            assertEquals(TrafficErrorSignal.NONE, det.onSingBoxLine(closedLine, "n_act", 10_000L + i * 100L))
+            assertEquals(TrafficErrorSignal.NONE, det.onSingBoxLine(cancelLine, "n_act", 10_000L + i * 100L))
+            assertEquals(TrafficErrorSignal.NONE, det.onSingBoxLine(otherNodeLine, "n_act", 10_000L + i * 100L))
+        }
+
+        // 5 real timeouts in 15s -> WAKE_L0 on 5th
+        for (i in 0 until 4) {
+            assertEquals(TrafficErrorSignal.NONE, det.onSingBoxLine(timeoutLine, "n_act", 20_000L + i * 200L))
+        }
+        assertEquals(TrafficErrorSignal.WAKE_L0, det.onSingBoxLine(timeoutLine, "n_act", 21_000L))
+
+        // 8 real EOFs on active node -> FAILOVER_EOF_BURST
+        det.reset("n_eof")
+        var failoverHits = 0
+        for (i in 0 until 8) {
+            val sig = det.onSingBoxLine(eofLine.replace("n_act", "n_eof"), "n_eof", 40_000L + i * 300L)
+            if (sig == TrafficErrorSignal.FAILOVER_EOF_BURST) failoverHits++
+        }
+        assertEquals(1, failoverHits)
+    }
 }

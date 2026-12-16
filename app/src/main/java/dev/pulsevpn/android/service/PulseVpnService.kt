@@ -264,6 +264,9 @@ class PulseVpnService : VpnService() {
                                     else -> "info"
                                 }
                                 controller.pushLog(lvl, "sing-box", line)
+                                if (lvl == "error") {
+                                    controller.onSingBoxLogLine(line)
+                                }
                             }
                             line = reader.readLine()
                         }

@@ -761,17 +761,36 @@ class AutoSelector(
         val allNodes = db.getNodesByIds(poolIds).filter { !it.excluded && it.id != failedActiveId }
         if (allNodes.isEmpty()) return@withContext (null to emptyList())
 
+        val checkServices = settings.autoSelect.serviceCheckEnabled &&
+            ServiceChecker.resolveSpecs(settings.autoSelect.requiredServices).isNotEmpty()
+        val now = System.currentTimeMillis() / 1000
+        val zeroServiceIds = if (checkServices) {
+            allNodes.filter {
+                ServiceChecker.isCachedZeroServices(it.id, settings.autoSelect.requiredServices, now)
+            }.mapTo(HashSet()) { it.id }
+        } else {
+            emptySet()
+        }
+
         val byId = allNodes.associateBy { it.id }
         val ordered = LinkedHashSet<String>()
 
-        // 1) Preferred live backups first (non-skipped)
+        // 1) Preferred live backups first (non-skipped, non-0/3 service relays)
         preferredBackups
-            .filter { it.id != failedActiveId && !it.excluded && it.id !in skippedIds && it.id in byId }
+            .filter {
+                it.id != failedActiveId &&
+                    !it.excluded &&
+                    it.id !in skippedIds &&
+                    it.id !in zeroServiceIds &&
+                    it.id in byId
+            }
             .forEach { ordered.add(it.id) }
 
         // 2) Remaining nodes interleaved round-robin across subscriptions,
-        //    prioritizing subscriptions that already have working/alive nodes (e.g. cascade/RU-relay subs)!
+        //    prioritizing subscriptions that already have working/alive nodes (e.g. cascade/RU-relay subs)
+        //    while pushing known 0/3 service nodes (like RU bank-only relays) to the very end!
         val bySub = allNodes
+            .filter { it.id !in zeroServiceIds }
             .sortedWith(compareByDescending<ProxyNode> { it.alive }.thenBy { it.score })
             .groupBy { it.subscriptionId }
             .values
@@ -791,24 +810,23 @@ class AutoSelector(
                 }
             }
         }
-        // 3) Skipped nodes as last resort if everything else failed
-        allNodes.filter { it.id in skippedIds }.forEach { ordered.add(it.id) }
+        // 3) Skipped nodes as fallback, and known 0/3 service nodes as absolute last resort
+        allNodes.filter { it.id in skippedIds && it.id !in zeroServiceIds }.forEach { ordered.add(it.id) }
+        allNodes.filter { it.id in zeroServiceIds }.forEach { ordered.add(it.id) }
 
         val candidateQueue = ordered.toList()
         val waves = listOf(0 until 12, 12 until 36, 36 until 68)
         val url1 = normalizeProbeUrl(settings.autoSelect.testUrl)
-        val now = System.currentTimeMillis() / 1000
         val startedAtMs = System.currentTimeMillis()
         val cooldownSecs = settings.autoSelect.cooldownMins * 60L
         val updatedMap = byId.toMutableMap()
 
-        val checkServices = settings.autoSelect.serviceCheckEnabled &&
-            ServiceChecker.resolveSpecs(settings.autoSelect.requiredServices).isNotEmpty()
         var bestPartialWinner: Pair<ProxyNode, dev.pulsevpn.android.model.NodeServiceReport>? = null
 
         for (wave in waves) {
-            // Hard 12-second total failover budget so UI/tunnel never stalls for 45+ seconds
-            if (System.currentTimeMillis() - startedAtMs >= 12_000L) break
+            // Hard 15-second total failover budget so UI/tunnel never stalls for 45+ seconds
+            // while still allowing Wave 2/3 when Wave 1 hits only 0/3 relays
+            if (System.currentTimeMillis() - startedAtMs >= 15_000L) break
             val slice = candidateQueue.subList(wave.first.coerceAtMost(candidateQueue.size), (wave.last + 1).coerceAtMost(candidateQueue.size))
             if (slice.isEmpty()) break
 
@@ -848,8 +866,14 @@ class AutoSelector(
                     return@withContext (winner to sortedAll)
                 }
 
-                // Verify top 3 fastest live candidates in this wave against required services (YouTube/Telegram/TikTok...)
-                val topCandidates = liveWave.sortedBy { it.latencyMs ?: Int.MAX_VALUE }.take(3)
+                // Verify top 5 fastest live candidates in this wave against required services (pushing cached 0/3 last)
+                val topCandidates = liveWave
+                    .sortedWith(
+                        compareBy<ProxyNode> {
+                            if (ServiceChecker.isCachedZeroServices(it.id, settings.autoSelect.requiredServices, now)) 1 else 0
+                        }.thenBy { it.latencyMs ?: Int.MAX_VALUE }
+                    )
+                    .take(5)
                 val reports = coroutineScope {
                     topCandidates.map { cand ->
                         async {

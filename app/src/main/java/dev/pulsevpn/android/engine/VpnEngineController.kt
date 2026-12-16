@@ -28,6 +28,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -36,10 +37,80 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.ArrayDeque
+
+enum class TrafficErrorSignal { NONE, WAKE_L0, FAILOVER_EOF_BURST }
+
+/**
+ * Watches real sing-box outbound traffic errors for the currently active node:
+ * - Wakes up L0 keep-alive immediately on timeout/EOF bursts (>= 5 errors in 15s) instead of waiting 6-15s.
+ * - Triggers direct verified failover on severe EOF/reset storms (>= 8 EOFs in 15s) from overloaded free
+ *   servers that still pass lightweight cp.cloudflare.com pings while killing real TLS app sockets.
+ */
+class ActiveErrorBurstDetector(
+    private val windowMs: Long = 15_000L,
+    private val wakeThreshold: Int = 5,
+    private val eofFailoverThreshold: Int = 8,
+    private val wakeCooldownMs: Long = 4_000L,
+    private val failoverCooldownMs: Long = 25_000L
+) {
+    private var trackedNodeId: String? = null
+    private val allErrors = ArrayDeque<Long>()
+    private val eofErrors = ArrayDeque<Long>()
+    private var lastWakeAtMs: Long = 0L
+    private var lastFailoverAtMs: Long = 0L
+
+    @Synchronized
+    fun reset(nodeId: String? = null) {
+        trackedNodeId = nodeId
+        allErrors.clear()
+        eofErrors.clear()
+    }
+
+    @Synchronized
+    fun onSingBoxLine(line: String, activeNodeId: String, nowMs: Long): TrafficErrorSignal {
+        if (!line.contains("using outbound/")) return TrafficErrorSignal.NONE
+        if (!line.contains("[$activeNodeId]")) return TrafficErrorSignal.NONE
+        // Ignore normal socket teardown during switch / app cancellation
+        if (line.contains("use of closed network connection") || line.contains("context canceled")) {
+            return TrafficErrorSignal.NONE
+        }
+        val isEof = line.contains(": EOF") ||
+            line.contains("connection reset by peer") ||
+            line.contains("broken pipe")
+        val isTimeout = line.contains("context deadline exceeded") ||
+            line.contains("i/o timeout")
+        if (!isEof && !isTimeout) return TrafficErrorSignal.NONE
+
+        if (trackedNodeId != activeNodeId) {
+            trackedNodeId = activeNodeId
+            allErrors.clear()
+            eofErrors.clear()
+        }
+        val cutoff = nowMs - windowMs
+        while (allErrors.isNotEmpty() && allErrors.peekFirst() < cutoff) allErrors.removeFirst()
+        while (eofErrors.isNotEmpty() && eofErrors.peekFirst() < cutoff) eofErrors.removeFirst()
+
+        allErrors.addLast(nowMs)
+        if (isEof) eofErrors.addLast(nowMs)
+
+        if (eofErrors.size >= eofFailoverThreshold && nowMs - lastFailoverAtMs >= failoverCooldownMs) {
+            lastFailoverAtMs = nowMs
+            allErrors.clear()
+            eofErrors.clear()
+            return TrafficErrorSignal.FAILOVER_EOF_BURST
+        }
+        if (allErrors.size >= wakeThreshold && nowMs - lastWakeAtMs >= wakeCooldownMs) {
+            lastWakeAtMs = nowMs
+            return TrafficErrorSignal.WAKE_L0
+        }
+        return TrafficErrorSignal.NONE
+    }
+}
 
 class VpnEngineController(
     private val context: Context,
@@ -91,6 +162,8 @@ class VpnEngineController(
     private val switchMutex = Mutex()
     private val failoverMutex = Mutex()
     private val skippedNodeIds = LinkedHashSet<String>()
+    private val l0WakeupChannel = Channel<Unit>(Channel.CONFLATED)
+    private val trafficErrorDetector = ActiveErrorBurstDetector()
     @Volatile private var manualChoiceActive: Boolean = false
 
     val selector = AutoSelector(db, singboxBin, runtimeDir, probeRecorder) { level, src, msg ->
@@ -361,7 +434,10 @@ class VpnEngineController(
                     pushLog("info", "selector", "Лёгкий фоновый прогрев узлов (до 250, без прерывания туннеля)...")
                     runCatching { selector.scanAllNodes(db.loadSettings(), backgroundLimit = 250) }
                     if (isConnected() && !manualChoiceActive) {
-                        hotSwitchToBestCandidateIfNeeded("фоновый прогрев")
+                        val curNow = _status.value.activeNode
+                        if (curNow != null && (!curNow.alive || curNow.failStreak > 0) && !curNow.pinned) {
+                            performVerifiedFailover(curNow.id, closeConnections = true)
+                        }
                     }
                 }
             }
@@ -495,14 +571,18 @@ class VpnEngineController(
             api.selectProxy(SingBoxConfigGen.PROXY_GROUP_TAG, node.id).onFailure { return@withContext Result.failure(it) }
             if (closeConnections) api.closeAllConnections()
             lastSwitchAtSec = System.currentTimeMillis() / 1000
-            db.setAutoState(PulseDb.KEY_LAST_GOOD_NODE, node.id)
+            trafficErrorDetector.reset(node.id)
+            val settings = db.loadSettings()
+            val isKnownZeroSvc = settings.autoSelect.serviceCheckEnabled &&
+                ServiceChecker.isCachedZeroServices(node.id, settings.autoSelect.requiredServices)
+            if (!isKnownZeroSvc) {
+                db.setAutoState(PulseDb.KEY_LAST_GOOD_NODE, node.id)
+            }
             pushLog("info", "selector", "Переключено на ${node.name} (${node.protocol.label}, ${node.latencyMs ?: 0} ms)")
             val poolNodes = db.getNodesByIds(activePoolIds)
                 .sortedWith(compareByDescending<ProxyNode> { it.alive }.thenBy { it.score })
             val skippedCopy = synchronized(skippedNodeIds) { skippedNodeIds.toSet() }
-            val nextBackups = poolNodes.filter { it.id != node.id && it.alive && !it.excluded && it.id !in skippedCopy }
-                .ifEmpty { poolNodes.filter { it.id != node.id && it.alive && !it.excluded } }
-                .take(3)
+            val nextBackups = pickDisplayBackups(poolNodes, node.id, skippedCopy, settings)
             _status.value = _status.value.copy(activeNode = node, backupNodes = nextBackups)
             PulseTileService.requestTileUpdate(context)
             PulseVpnService.notifyUpdate(context)
@@ -585,6 +665,34 @@ class VpnEngineController(
      * - Probes candidate backups in parallel BEFORE switching so failover ALWAYS lands on a verified
      *   live node, and closes dead sockets (closeConnections = true) so apps recover immediately!
      */
+    /**
+     * Feeds live sing-box log lines into the real-traffic error burst detector so overloaded
+     * or dead active nodes wake up L0 immediately (or fail over directly on severe EOF storms).
+     */
+    fun onSingBoxLogLine(line: String) {
+        if (!isConnected()) return
+        val active = _status.value.activeNode ?: return
+        val nowMs = System.currentTimeMillis()
+        val nowSec = nowMs / 1000
+        if (lastSwitchAtSec > 0L && nowSec - lastSwitchAtSec < L0_POST_SWITCH_GRACE_SEC) return
+
+        when (trafficErrorDetector.onSingBoxLine(line, active.id, nowMs)) {
+            TrafficErrorSignal.NONE -> return
+            TrafficErrorSignal.WAKE_L0 -> {
+                l0WakeupChannel.trySend(Unit)
+            }
+            TrafficErrorSignal.FAILOVER_EOF_BURST -> {
+                if (manualChoiceActive || active.pinned) return
+                scope.launch {
+                    val settings = db.loadSettings()
+                    if (!settings.autoSelectEnabled || _status.value.activeNode?.id != active.id) return@launch
+                    pushLog("warn", "keeper", "Массовые обрывы EOF/reset на ${active.name} — ищем стабильную замену...")
+                    performVerifiedFailover(active.id, closeConnections = true, requireServicesForRecovery = true)
+                }
+            }
+        }
+    }
+
     private fun startActiveKeepAlive() {
         keepAliveJob?.cancel()
         keepAliveJob = scope.launch {
@@ -599,7 +707,7 @@ class VpnEngineController(
                     isScreenOn -> L0_SCREEN_ON_INTERVAL_MS
                     else -> L0_SCREEN_OFF_INTERVAL_MS
                 }
-                delay(waitMs)
+                withTimeoutOrNull(waitMs) { l0WakeupChannel.receive() }
                 if (!isConnected()) break
 
                 val api = clashApi ?: continue
@@ -638,7 +746,11 @@ class VpnEngineController(
                     consecutiveFails = 0
                     slowStreak = if (ms >= L0_SLOW_LATENCY_MS) slowStreak + 1 else 0
                     val updated = selector.recordSingleProbe(activeNode, true, ms, settings, usedUrl, "L0_keepalive")
-                    db.setAutoState(PulseDb.KEY_LAST_GOOD_NODE, activeNode.id)
+                    val isKnownZeroSvc = settings.autoSelect.serviceCheckEnabled &&
+                        ServiceChecker.isCachedZeroServices(activeNode.id, settings.autoSelect.requiredServices)
+                    if (!isKnownZeroSvc) {
+                        db.setAutoState(PulseDb.KEY_LAST_GOOD_NODE, activeNode.id)
+                    }
                     if (_status.value.activeNode?.id == activeNode.id) {
                         _status.value = _status.value.copy(activeNode = updated)
                     }
@@ -675,7 +787,11 @@ class VpnEngineController(
      * Probes candidate standbys in parallel waves inside config.json and switches to the fastest
      * verified live node — zero TUN restarts, zero blind switches to dead backups!
      */
-    private suspend fun performVerifiedFailover(failedActiveId: String, closeConnections: Boolean): ProxyNode? {
+    private suspend fun performVerifiedFailover(
+        failedActiveId: String,
+        closeConnections: Boolean,
+        requireServicesForRecovery: Boolean = false
+    ): ProxyNode? {
         if (!failoverMutex.tryLock()) return null
         return try {
             if (_status.value.activeNode?.id != failedActiveId) return null
@@ -699,17 +815,36 @@ class VpnEngineController(
                 val res = hotSwitchNode(winner, closeConnections = closeConnections)
                 if (res.isSuccess) return winner
             } else {
-                // Before giving up, re-probe current node once in case it was a transient LTE hiccup
+                // Before giving up, re-probe current node once in case it was a transient LTE hiccup.
+                // Never treat a plain cp.cloudflare.com ping as recovery if failover was triggered by 0/3 service failure!
                 val curNode = _status.value.activeNode
                 if (curNode != null && curNode.id == failedActiveId) {
-                    val url1 = AutoSelector.normalizeProbeUrl(settings.autoSelect.testUrl)
-                    val recoverMs = api.testDelay(curNode.id, url1, 3_500).getOrNull()
-                    if (recoverMs != null) {
-                        val restored = selector.recordSingleProbe(curNode, true, recoverMs, settings, url1, "L0_recover")
-                        db.setAutoState(PulseDb.KEY_LAST_GOOD_NODE, curNode.id)
-                        _status.value = _status.value.copy(activeNode = restored)
-                        pushLog("info", "keeper", "Текущий узел ${curNode.name} восстановился ($recoverMs ms)")
-                        return restored
+                    val servicesEnabled = settings.autoSelect.serviceCheckEnabled &&
+                        ServiceChecker.resolveSpecs(settings.autoSelect.requiredServices).isNotEmpty()
+                    if (requireServicesForRecovery && servicesEnabled) {
+                        val recSvc = ServiceChecker.checkNodeViaClashApi(
+                            api = api,
+                            nodeId = curNode.id,
+                            serviceIds = settings.autoSelect.requiredServices,
+                            useCache = false
+                        )
+                        if (recSvc.passedCount > 0) {
+                            _serviceReport.value = recSvc
+                            pushLog("info", "keeper", "Сервисы на ${curNode.name} восстановились (${recSvc.passedCount}/${recSvc.results.size})")
+                            return curNode
+                        }
+                    } else {
+                        val url1 = AutoSelector.normalizeProbeUrl(settings.autoSelect.testUrl)
+                        val recoverMs = api.testDelay(curNode.id, url1, 3_500).getOrNull()
+                        if (recoverMs != null) {
+                            val restored = selector.recordSingleProbe(curNode, true, recoverMs, settings, url1, "L0_recover")
+                            if (!servicesEnabled || !ServiceChecker.isCachedZeroServices(curNode.id, settings.autoSelect.requiredServices)) {
+                                db.setAutoState(PulseDb.KEY_LAST_GOOD_NODE, curNode.id)
+                            }
+                            _status.value = _status.value.copy(activeNode = restored)
+                            pushLog("info", "keeper", "Текущий узел ${curNode.name} восстановился ($recoverMs ms)")
+                            return restored
+                        }
                     }
                 }
                 pushLog("error", "keeper", "Ни один из проверенных резервов не ответил — проверьте интернет или обновите подписки")
@@ -722,25 +857,6 @@ class VpnEngineController(
 
     private suspend fun rescueExhaustedPoolInPlace(failedActiveId: String) {
         performVerifiedFailover(failedActiveId, closeConnections = true)
-    }
-
-    /**
-     * Hot-switches to a better candidate already inside config.json if the current pool degraded.
-     * NEVER calls connectAutopilot() / NEVER restarts TUN.
-     */
-    private suspend fun hotSwitchToBestCandidateIfNeeded(reasonTag: String) {
-        val cur = _status.value.activeNode ?: return
-        val poolNodes = db.getNodesByIds(activePoolIds)
-            .sortedWith(compareByDescending<ProxyNode> { it.alive }.thenBy { it.score })
-        val skippedSnap = synchronized(skippedNodeIds) { skippedNodeIds.toSet() }
-        val best = poolNodes.firstOrNull { it.id != cur.id && it.alive && !it.excluded && it.id !in skippedSnap }
-            ?: return
-        val curAlive = cur.alive && cur.failStreak == 0
-        val gain = cur.score - best.score
-        if (!curAlive || gain >= UpgradePolicy.DEFAULT_UPGRADE_THRESHOLD) {
-            pushLog("info", "selector", "Апгрейд ($reasonTag) без обрыва TUN → ${best.name}")
-            hotSwitchNode(best, closeConnections = false)
-        }
     }
 
     /**
@@ -790,8 +906,21 @@ class VpnEngineController(
                 )
             ) {
                 is AutoSelector.EvalDecision.Switch -> {
-                    pushLog("info", "selector", dec.reason)
-                    hotSwitchNode(dec.node, closeConnections = dec.closeConnections)
+                    if (dec.closeConnections) {
+                        performVerifiedFailover(active.id, closeConnections = true)
+                    } else {
+                        val servicesEnabled = settings.autoSelect.serviceCheckEnabled &&
+                            ServiceChecker.resolveSpecs(settings.autoSelect.requiredServices).isNotEmpty()
+                        val allowed = if (servicesEnabled) {
+                            val candRep = ServiceChecker.checkNodeViaClashApi(api, dec.node.id, settings.autoSelect.requiredServices)
+                            val curPassed = _serviceReport.value?.takeIf { it.nodeId == active.id }?.passedCount ?: 1
+                            candRep.passedCount > 0 && (candRep.allOk || candRep.passedCount >= curPassed)
+                        } else true
+                        if (allowed) {
+                            pushLog("info", "selector", dec.reason)
+                            hotSwitchNode(dec.node, closeConnections = false)
+                        }
+                    }
                 }
                 is AutoSelector.EvalDecision.PoolExhausted -> {
                     if (settings.autoSelectEnabled) {
@@ -851,7 +980,7 @@ class VpnEngineController(
                         val severeServiceFail = svcReport != null && (svcReport.passedCount == 0 || svcReport.failedLabels.size >= 2)
                         if (severeServiceFail) {
                             pushLog("warn", "selector", "На стартовой ноде ${currentActive.name} недоступны: ${svcReport!!.failedLabels.joinToString(", ")} — подбираем рабочую...")
-                            val rescued = performVerifiedFailover(currentActive.id, closeConnections = true)
+                            val rescued = performVerifiedFailover(currentActive.id, closeConnections = true, requireServicesForRecovery = true)
                             if (rescued != null) {
                                 currentActive = rescued
                             }
@@ -993,8 +1122,13 @@ class VpnEngineController(
                     AutoSelector.EvalDecision.Keep -> {}
                 }
 
-                // Periodic service reachability check on active node (every 2nd cycle ~60s)
-                if (!switchedThisCycle && servicesEnabled && monitorCycle % 2 == 0) {
+                // Periodic service reachability check on active node:
+                // - Every cycle (~30s) if active node is currently stuck at 0/N services so we escape fast
+                // - Every 2nd cycle (~60s) for healthy nodes to save mobile battery & data
+                val activeKnownZeroSvc = _serviceReport.value?.takeIf { it.nodeId == active.id }?.let {
+                    it.results.isNotEmpty() && it.passedCount == 0
+                } == true
+                if (!switchedThisCycle && servicesEnabled && (activeKnownZeroSvc || monitorCycle % 2 == 0)) {
                     val rep = verifyActiveServicesNow()
                     if (rep != null) {
                         val severeFail = rep.passedCount == 0 || rep.failedLabels.size >= 2
@@ -1002,10 +1136,16 @@ class VpnEngineController(
                             consecutiveServiceFails = 0
                         } else {
                             consecutiveServiceFails++
-                            pushLog("warn", "selector", "Сервисы на ${active.name}: не отвечают ${rep.failedLabels.joinToString(", ")} ($consecutiveServiceFails/2)")
-                            if (settings.autoSelectEnabled && !manualChoiceActive && !active.pinned && consecutiveServiceFails >= 2) {
+                            val neededFails = if (rep.passedCount == 0) 1 else 2
+                            pushLog("warn", "selector", "Сервисы на ${active.name}: не отвечают ${rep.failedLabels.joinToString(", ")} ($consecutiveServiceFails/$neededFails)")
+                            if (settings.autoSelectEnabled && !manualChoiceActive && !active.pinned && consecutiveServiceFails >= neededFails) {
                                 consecutiveServiceFails = 0
-                                performVerifiedFailover(active.id, closeConnections = true)
+                                val rescued = performVerifiedFailover(
+                                    active.id,
+                                    closeConnections = true,
+                                    requireServicesForRecovery = true
+                                )
+                                if (rescued != null) switchedThisCycle = true
                             }
                         }
                     }
@@ -1044,30 +1184,45 @@ class VpnEngineController(
                         pushLog("info", "selector", "Автопилот 24/7: лёгкий фоновый скан ($reason)...")
                         val scanRes = runCatching { selector.scanAllNodes(db.loadSettings(), backgroundLimit = 300) }.getOrNull()
                         if (scanRes != null && isConnected() && !manualChoiceActive) {
-                            val freshNow = db.getNodesByIds(activePoolIds).count { it.alive && !it.excluded }
-                            if (freshNow <= 2 && scanRes.aliveFound >= 1) {
-                                hotSwitchToBestCandidateIfNeeded("фоновый скан")
+                            val curNow = _status.value.activeNode
+                            if (curNow != null && (!curNow.alive || curNow.failStreak > 0) && !curNow.pinned) {
+                                performVerifiedFailover(curNow.id, closeConnections = true)
                             }
                         }
                     }
                 }
-
-                // 3) If active candidates are nearly dead (<= 2 live), hot-switch to best alive candidate in config
-                //    (never call connectAutopilot from background — new candidates apply on next user connect)
-                if (aliveInPool <= 2 && !manualChoiceActive) {
-                    hotSwitchToBestCandidateIfNeeded("низкий запас пула")
-                }
             }
         }
+    }
+
+    private fun pickDisplayBackups(
+        pool: List<ProxyNode>,
+        activeId: String?,
+        skippedSnap: Set<String>,
+        settings: AppSettings
+    ): List<ProxyNode> {
+        val checkServices = settings.autoSelect.serviceCheckEnabled &&
+            ServiceChecker.resolveSpecs(settings.autoSelect.requiredServices).isNotEmpty()
+        val now = System.currentTimeMillis() / 1000
+        val base = pool.filter { it.id != activeId && it.alive && !it.excluded }
+        val nonZero = if (checkServices) {
+            base.filter { !ServiceChecker.isCachedZeroServices(it.id, settings.autoSelect.requiredServices, now) }
+        } else {
+            base
+        }
+        val preferred = nonZero.filter { it.id !in skippedSnap }
+            .ifEmpty { nonZero }
+            .ifEmpty { base.filter { it.id !in skippedSnap } }
+            .ifEmpty { base }
+        return preferred.take(3)
     }
 
     private fun refreshPoolSummary(pool: List<ProxyNode>) {
         val curId = _status.value.activeNode?.id
         val updatedActive = pool.firstOrNull { it.id == curId } ?: _status.value.activeNode
         val skippedSnap = synchronized(skippedNodeIds) { skippedNodeIds.toSet() }
-        val backups = pool.filter { it.id != curId && it.alive && !it.excluded && it.id !in skippedSnap }
-            .ifEmpty { pool.filter { it.id != curId && it.alive && !it.excluded } }
-            .take(3)
+        val settings = db.loadSettings()
+        val backups = pickDisplayBackups(pool, curId, skippedSnap, settings)
         val lats = pool.filter { it.alive && it.latencyMs != null }.mapNotNull { it.latencyMs }
         val avg = if (lats.isEmpty()) null else lats.sum() / lats.size
         _status.value = _status.value.copy(

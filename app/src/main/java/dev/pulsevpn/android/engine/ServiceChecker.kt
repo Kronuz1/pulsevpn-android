@@ -24,6 +24,7 @@ data class ServiceProbeSpec(
 
 object ServiceChecker {
     private const val CACHE_TTL_SEC = 180L
+    private const val ZERO_SERVICE_PENALTY_TTL_SEC = 300L
 
     val allServices: List<ServiceProbeSpec> = listOf(
         ServiceProbeSpec(
@@ -81,10 +82,24 @@ object ServiceChecker {
 
     fun getCachedReport(nodeId: String, requiredIds: List<String>, nowSec: Long = System.currentTimeMillis() / 1000): NodeServiceReport? {
         val rep = cache[nodeId] ?: return null
-        if (nowSec - rep.checkedAtSec > CACHE_TTL_SEC) return null
+        val ttl = if (rep.results.isNotEmpty() && rep.passedCount == 0) ZERO_SERVICE_PENALTY_TTL_SEC else CACHE_TTL_SEC
+        if (nowSec - rep.checkedAtSec > ttl) return null
         val want = requiredIds.map { it.lowercase() }.toSet()
         val have = rep.results.map { it.serviceId }.toSet()
         return if (want.all { it in have }) rep else null
+    }
+
+    /**
+     * Returns true when [nodeId] recently failed ALL required services (0/N), e.g. a Russian
+     * bank-only relay that answers cp.cloudflare.com quickly but blocks YouTube/Telegram/TikTok.
+     */
+    fun isCachedZeroServices(nodeId: String, requiredIds: List<String>, nowSec: Long = System.currentTimeMillis() / 1000): Boolean {
+        val rep = getCachedReport(nodeId, requiredIds, nowSec) ?: return false
+        return rep.results.isNotEmpty() && rep.passedCount == 0
+    }
+
+    internal fun putCachedReportForTest(report: NodeServiceReport) {
+        cache[report.nodeId] = report
     }
 
     fun invalidate(nodeId: String? = null) {
