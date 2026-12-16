@@ -283,4 +283,22 @@ class AutoSelectorTest {
         assertTrue(winner!!.allOk)
         assertEquals(listOf("TikTok"), fastPartial.failedLabels)
     }
+
+    @Test
+    fun `sanitizeAndValidateOutbound rejects loopback and unspecified dummy server hosts`() {
+        for (badHost in listOf("127.0.0.0", "127.0.0.1", "0.0.0.0", "localhost", "::1", "::")) {
+            val ob = org.json.JSONObject()
+                .put("type", "vless")
+                .put("server", badHost)
+                .put("server_port", 443)
+                .put("uuid", "11111111-1111-1111-1111-111111111111")
+            assertEquals(null, SingBoxConfigGen.sanitizeAndValidateOutbound(ob))
+        }
+        val good = org.json.JSONObject()
+            .put("type", "vless")
+            .put("server", "1.2.3.4")
+            .put("server_port", 443)
+            .put("uuid", "11111111-1111-1111-1111-111111111111")
+        assertNotNull(SingBoxConfigGen.sanitizeAndValidateOutbound(good))
+    }
 }

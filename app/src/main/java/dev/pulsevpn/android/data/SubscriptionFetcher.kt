@@ -10,6 +10,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -68,9 +70,14 @@ class SubscriptionFetcher(private val db: PulseDb) {
             all.filter { it.enabled }
         }
 
+        val sem = Semaphore(4)
         val results = coroutineScope {
             targets.map { sub ->
-                async { sub to fetchSingle(sub) }
+                async {
+                    sem.withPermit {
+                        sub to fetchSingle(sub)
+                    }
+                }
             }.awaitAll()
         }
 

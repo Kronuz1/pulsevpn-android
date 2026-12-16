@@ -476,7 +476,14 @@ object SingBoxConfigGen {
     fun sanitizeAndValidateOutbound(ob: JSONObject): JSONObject? {
         val type = ob.optString("type", "").lowercase()
         val server = ob.optString("server", "").trim()
-        if (server.isEmpty()) return null
+        if (server.isEmpty() ||
+            server.equals("null", ignoreCase = true) ||
+            server.equals("localhost", ignoreCase = true) ||
+            server.startsWith("127.") ||
+            server == "0.0.0.0" ||
+            server == "::" ||
+            server == "::1"
+        ) return null
 
         val port = ob.optInt("server_port", 0)
         if (type == "hysteria2" && ob.has("server_ports")) {

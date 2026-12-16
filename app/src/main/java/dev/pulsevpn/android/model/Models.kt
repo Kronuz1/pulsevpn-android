@@ -135,6 +135,7 @@ data class RoutingSettings(
     val userIgnoredAutoPackages: List<String> = emptyList(),
     val presets: Map<String, String> = mapOf(
         "youtube" to "proxy",
+        "telegram" to "proxy",
         "discord" to "proxy",
         "ai_services" to "proxy",
         "ru_banks" to "direct"

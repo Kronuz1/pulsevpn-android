@@ -955,23 +955,32 @@ class VpnEngineController(
                     )
                 ) {
                     is AutoSelector.EvalDecision.Switch -> {
-                        // Before smooth upgrade, verify the faster candidate opens at least as many required services
-                        val allowed = if (!dec.closeConnections && servicesEnabled) {
-                            val candReport = ServiceChecker.checkNodeViaClashApi(api, dec.node.id, settings.autoSelect.requiredServices)
-                            val curPassed = _serviceReport.value?.takeIf { it.nodeId == active.id }?.passedCount ?: 1
-                            if (candReport.allOk || candReport.passedCount >= curPassed) {
-                                true
-                            } else {
-                                pushLog("info", "selector", "Апгрейд на ${dec.node.name} отклонён: не отвечают ${candReport.failedLabels.joinToString(", ")}")
-                                false
+                        if (dec.closeConnections) {
+                            // Always route failover through mutex-guarded verified search (never blindly switch to a 0/3 bank-relay node!)
+                            val rescued = performVerifiedFailover(active.id, closeConnections = true)
+                            if (rescued != null) {
+                                consecutiveServiceFails = 0
+                                switchedThisCycle = true
                             }
-                        } else true
+                        } else {
+                            // Before smooth upgrade, verify the faster candidate actually opens required services
+                            val allowed = if (servicesEnabled) {
+                                val candReport = ServiceChecker.checkNodeViaClashApi(api, dec.node.id, settings.autoSelect.requiredServices)
+                                val curPassed = _serviceReport.value?.takeIf { it.nodeId == active.id }?.passedCount ?: 1
+                                if (candReport.passedCount > 0 && (candReport.allOk || candReport.passedCount >= curPassed)) {
+                                    true
+                                } else {
+                                    pushLog("info", "selector", "Апгрейд на ${dec.node.name} отклонён: не отвечают ${candReport.failedLabels.joinToString(", ")}")
+                                    false
+                                }
+                            } else true
 
-                        if (allowed) {
-                            pushLog("info", "selector", dec.reason)
-                            hotSwitchNode(dec.node, dec.closeConnections)
-                            consecutiveServiceFails = 0
-                            switchedThisCycle = true
+                            if (allowed) {
+                                pushLog("info", "selector", dec.reason)
+                                hotSwitchNode(dec.node, false)
+                                consecutiveServiceFails = 0
+                                switchedThisCycle = true
+                            }
                         }
                     }
                     is AutoSelector.EvalDecision.PoolExhausted -> {
