@@ -9,17 +9,22 @@ import dev.pulsevpn.android.model.ScanProgress
 import dev.pulsevpn.android.util.SecurityUtils
 import dev.pulsevpn.android.util.SecurityUtils.writeTextAtomically
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -131,7 +136,7 @@ class AutoSelector(
 
     @Volatile private var cancelScanRequested = false
     @Volatile private var activeScannerProc: Process? = null
-    private val scanDispatcher = Dispatchers.IO.limitedParallelism(32)
+    private val scanDispatcher = Dispatchers.IO.limitedParallelism(48)
     private val bgScanDispatcher = Dispatchers.IO.limitedParallelism(12)
 
     fun cancelScan() {
@@ -145,11 +150,12 @@ class AutoSelector(
 
     companion object {
         private const val BATCH_SIZE = 160
-        private const val CONCURRENT_PROBES = 24
-        private const val BG_CONCURRENT_PROBES = 10
-        private const val TCP_PREFILTER_CONCURRENCY = 32
-        private const val BG_TCP_PREFILTER_CONCURRENCY = 12
-        private const val TCP_PREFILTER_TIMEOUT_MS = 1200
+        private const val WAVE_SIZE = 400
+        private const val CONCURRENT_PROBES = 32
+        private const val BG_CONCURRENT_PROBES = 12
+        private const val TCP_PREFILTER_CONCURRENCY = 48
+        private const val BG_TCP_PREFILTER_CONCURRENCY = 16
+        private const val TCP_PREFILTER_TIMEOUT_MS = 900
 
         fun computeScore(latencyMs: Int, jitterMs: Int, successRate: Float): Float {
             val loss = (1f - successRate.coerceIn(0f, 1f))
@@ -157,13 +163,25 @@ class AutoSelector(
         }
 
         /**
-         * Avoid double-TLS overhead during URL-test (VPN tunnel itself is already encrypted).
-         * Converts legacy default HTTPS generate_204 URLs to HTTP for true RTT (matches Throne/NekoBox).
+         * Upgrades legacy connectivity-only URLs (`cp.cloudflare.com` / `gstatic.com`, which falsely
+         * pass on Russian bank relays and DPI-broken servers) to real Telegram reachability (`https://api.telegram.org/`).
          */
-        fun normalizeProbeUrl(url: String): String = when (url.trim()) {
-            "https://www.gstatic.com/generate_204" -> "http://www.gstatic.com/generate_204"
-            "https://cp.cloudflare.com/generate_204" -> "http://cp.cloudflare.com/generate_204"
-            else -> url.trim().ifEmpty { "http://cp.cloudflare.com/generate_204" }
+        fun normalizeProbeUrl(url: String): String = when (url.trim().lowercase()) {
+            "",
+            "http://cp.cloudflare.com/generate_204",
+            "https://cp.cloudflare.com/generate_204",
+            "http://www.gstatic.com/generate_204",
+            "https://www.gstatic.com/generate_204" -> "https://api.telegram.org/"
+            else -> url.trim()
+        }
+
+        fun normalizeSecondaryProbeUrl(url: String): String = when (url.trim().lowercase()) {
+            "",
+            "http://cp.cloudflare.com/generate_204",
+            "https://cp.cloudflare.com/generate_204",
+            "http://www.gstatic.com/generate_204",
+            "https://www.gstatic.com/generate_204" -> "https://www.youtube.com/generate_204"
+            else -> url.trim()
         }
 
         /**
@@ -235,10 +253,12 @@ class AutoSelector(
             nowSec: Long
         ): ProxyNode? {
             val filtered = allNodes.filter {
-                settings.selectedNodeId == it.id || !Parsers.isExcludedOrInfoNode(
-                    it,
-                    settings.autoSelect.excludedKeywords,
-                    settings.autoSelect.excludedCountries
+                settings.selectedNodeId == it.id || (
+                    !Parsers.isExcludedOrInfoNode(
+                        it,
+                        settings.autoSelect.excludedKeywords,
+                        settings.autoSelect.excludedCountries
+                    ) && !Parsers.isNonBypassAutoNode(it, settings.autoSelect.preferredCountries)
                 )
             }
             if (filtered.isEmpty()) return null
@@ -279,10 +299,12 @@ class AutoSelector(
             ServiceChecker.resolveSpecs(settings.autoSelect.requiredServices).isNotEmpty()
 
         val all = db.listNodes(onlyEnabledSubs = true).filter {
-            it.id == activeId || !Parsers.isExcludedOrInfoNode(
-                it,
-                settings.autoSelect.excludedKeywords,
-                settings.autoSelect.excludedCountries
+            it.id == activeId || (
+                !Parsers.isExcludedOrInfoNode(
+                    it,
+                    settings.autoSelect.excludedKeywords,
+                    settings.autoSelect.excludedCountries
+                ) && !Parsers.isNonBypassAutoNode(it, settings.autoSelect.preferredCountries)
             )
         }
         val passingIds = if (checkServices) {
@@ -484,6 +506,7 @@ class AutoSelector(
         settings: AppSettings,
         onlySubId: String? = null,
         backgroundLimit: Int? = null,
+        stopAfterAlive: Int? = null,
         onQuickReady: (suspend () -> Unit)? = null
     ): ScanProgress = withContext(if (backgroundLimit != null) bgScanDispatcher else scanDispatcher) {
         scanMutex.withLock {
@@ -496,7 +519,8 @@ class AutoSelector(
 
             val allEligible = db.listNodes(onlyEnabledSubs = onlySubId == null).filter { n ->
                 if (onlySubId != null && n.subscriptionId != onlySubId) return@filter false
-                !Parsers.isExcludedOrInfoNode(n, settings.autoSelect.excludedKeywords, settings.autoSelect.excludedCountries)
+                !Parsers.isExcludedOrInfoNode(n, settings.autoSelect.excludedKeywords, settings.autoSelect.excludedCountries) &&
+                    !Parsers.isNonBypassAutoNode(n, settings.autoSelect.preferredCountries)
             }
             val targets = if (backgroundLimit != null && allEligible.size > backgroundLimit) {
                 // In background mode, sample evenly across subscriptions (preferring alive or least-recently tested)
@@ -518,7 +542,24 @@ class AutoSelector(
                 }
                 sampled
             } else {
-                allEligible
+                // Interleave ALL 2000-3000 nodes round-robin across all subscriptions so early batches cover every sub!
+                val bySub = allEligible
+                    .sortedWith(compareByDescending<ProxyNode> { it.alive }.thenBy { it.lastTested ?: 0L })
+                    .groupBy { it.subscriptionId }
+                    .values
+                    .map { ArrayDeque(it) }
+                val rrAll = ArrayList<ProxyNode>(allEligible.size)
+                var added = true
+                while (added) {
+                    added = false
+                    for (q in bySub) {
+                        if (q.isNotEmpty()) {
+                            rrAll.add(q.removeFirst())
+                            added = true
+                        }
+                    }
+                }
+                rrAll
             }
             val totalAll = targets.size
             if (totalAll == 0) {
@@ -529,179 +570,210 @@ class AutoSelector(
 
             val tcpLimit = if (backgroundLimit != null) BG_TCP_PREFILTER_CONCURRENCY else TCP_PREFILTER_CONCURRENCY
             val probeLimit = if (backgroundLimit != null) BG_CONCURRENT_PROBES else CONCURRENT_PROBES
-            val now = System.currentTimeMillis() / 1000
             val cooldownSecs = settings.autoSelect.cooldownMins * 60L
-            var candidates: List<ProxyNode> = targets
-
-            // Phase 1: Fast TCP Pre-Filter when scanning > 45 nodes
-            if (totalAll > 45) {
-                val udpNodes = targets.filter { it.protocol == Protocol.HYSTERIA2 || it.protocol == Protocol.TUIC }
-                val tcpNodes = targets.filter { it.protocol != Protocol.HYSTERIA2 && it.protocol != Protocol.TUIC }
-
-                _scanProgress.value = ScanProgress(true, "Быстрый TCP-фильтр $totalAll узлов...", 0, totalAll, 0)
-                onLog("info", "selector", "Фаза 1: быстрый TCP-фильтр ${tcpNodes.size} узлов (+${udpNodes.size} UDP)")
-
-                val tcpSem = Semaphore(tcpLimit)
-                val tcpDone = AtomicInteger(0)
-                val tcpAlive = AtomicInteger(0)
-
-                val tcpResults = coroutineScope {
-                    tcpNodes.map { node ->
-                        async {
-                            tcpSem.withPermit {
-                                if (cancelScanRequested) return@withPermit node to null
-                                val ms = tcpPingMs(node.server, node.port)
-                                val done = tcpDone.incrementAndGet()
-                                if (ms != null) tcpAlive.incrementAndGet()
-                                if (done % 40 == 0 || done == tcpNodes.size) {
-                                    _scanProgress.value = ScanProgress(
-                                        true,
-                                        "TCP-фильтр: $done/${tcpNodes.size} (${tcpAlive.get()} откл.)",
-                                        done,
-                                        totalAll,
-                                        0
-                                    )
-                                }
-                                node to ms
-                            }
-                        }
-                    }.awaitAll()
-                }
-
-                if (!cancelScanRequested) {
-                    val aliveTcp = tcpResults.filter { it.second != null }
-                        .sortedWith(compareByDescending<Pair<ProxyNode, Int?>> { it.first.alive }.thenBy { it.second!! })
-                        .map { it.first }
-                    val deadTcp = tcpResults.filter { it.second == null }.map { it.first }
-
-                    if (aliveTcp.isNotEmpty() || udpNodes.isNotEmpty()) {
-                        if (deadTcp.isNotEmpty()) {
-                            val deadUpdates = deadTcp.map { n ->
-                                val st = metricsStore.record(n.id, false, null)
-                                buildStatsUpdate(n, st, false, null, settings.autoSelect.failoverThreshold, cooldownSecs, now)
-                            }
-                            db.batchSaveNodeStats(deadUpdates)
-                        }
-                        val surviving = aliveTcp + udpNodes
-                        val bySub = surviving.groupBy { it.subscriptionId }
-                        val orderedQueues = bySub.values
-                            .sortedWith(
-                                compareByDescending<List<ProxyNode>> { grp -> grp.count { it.alive } }
-                                    .thenBy { it.size }
-                            )
-                            .map { ArrayDeque(it) }
-
-                        val rr = ArrayList<ProxyNode>(surviving.size)
-                        var addedAny = true
-                        while (addedAny) {
-                            addedAny = false
-                            for (q in orderedQueues) {
-                                if (q.isNotEmpty()) {
-                                    rr.add(q.removeFirst())
-                                    addedAny = true
-                                }
-                            }
-                        }
-                        candidates = rr
-                        onLog("info", "selector", "TCP-фильтр отсеял ${deadTcp.size} мёртвых; проверяем все ${candidates.size} выживших по подпискам")
-                    }
-                }
-            }
-
-            if (cancelScanRequested) {
-                val p = ScanProgress(false, "Остановлено", 0, totalAll, 0)
-                _scanProgress.value = p
-                return@withContext p
-            }
-
-            // Phase 2: Real sing-box URL-test on surviving candidates
-            val totalPhase2 = candidates.size
-            _scanProgress.value = ScanProgress(true, "Проверка $totalPhase2 кандидатов...", 0, totalPhase2, 0)
             runtimeDir.mkdirs()
 
             val scannerPort = settings.clashApiPort + 73
             val secret = SecurityUtils.secureRandomHex(16)
-            var tested = 0
+            val probeUrl = normalizeProbeUrl(settings.autoSelect.testUrl)
+            var processedTotal = 0
+            var testedPhase2 = 0
             var alive = 0
             var quickNotified = false
-            val chunks = candidates.chunked(BATCH_SIZE)
+            var stoppedEarly = false
 
-            for ((idx, chunk) in chunks.withIndex()) {
-                if (cancelScanRequested) break
-                _scanProgress.value = ScanProgress(
-                    true,
-                    "Пакет ${idx + 1}/${chunks.size} ($tested/$totalPhase2)",
-                    tested,
-                    totalPhase2,
-                    alive
-                )
+            // When stopAfterAlive is set (e.g. startup warm-up looking for 25 live Telegram nodes across 2000-3000 servers),
+            // sweep round-robin across ALL subscriptions in 400-node waves: fast TCP pre-filter + sing-box Telegram test per wave,
+            // stopping immediately once stopAfterAlive is reached (or sweeping all 3000 if needed!).
+            val waves: List<List<ProxyNode>> = if (stopAfterAlive != null && totalAll > WAVE_SIZE) {
+                targets.chunked(WAVE_SIZE)
+            } else {
+                listOf(targets)
+            }
 
-                val validChunk = filterValidBatch(
-                    chunk.filter { runCatching { SingBoxConfigGen.sanitizeAndValidateOutbound(org.json.JSONObject(it.singboxOutboundJson)) != null }.getOrDefault(false) },
-                    scannerPort,
-                    secret
-                )
-                if (validChunk.isNotEmpty() && !cancelScanRequested) {
-                    val cfgFile = File(runtimeDir, "scanner_config.json")
-                    cfgFile.writeTextAtomically(SingBoxConfigGen.generateScannerConfig(validChunk, scannerPort, secret))
+            for ((waveIdx, waveTargets) in waves.withIndex()) {
+                if (cancelScanRequested || stoppedEarly) break
+                val now = System.currentTimeMillis() / 1000
+                var candidates: List<ProxyNode> = waveTargets
+                val wavePrefix = if (waves.size > 1) "Волна ${waveIdx + 1}/${waves.size}: " else ""
 
-                    val proc = runCatching {
-                        ProcessBuilder(singboxBin.absolutePath, "run", "-c", cfgFile.absolutePath)
-                            .directory(runtimeDir)
-                            .redirectErrorStream(true)
-                            .start()
-                    }.getOrNull()
+                // Phase 1: Fast TCP Pre-Filter when wave has > 45 nodes
+                if (waveTargets.size > 45) {
+                    val udpNodes = waveTargets.filter { it.protocol == Protocol.HYSTERIA2 || it.protocol == Protocol.TUIC }
+                    val tcpNodes = waveTargets.filter { it.protocol != Protocol.HYSTERIA2 && it.protocol != Protocol.TUIC }
 
-                    if (proc != null) {
-                        activeScannerProc = proc
-                        try {
-                            val api = ClashApiClient(scannerPort, secret)
-                            var ready = false
-                            for (i in 0 until 40) {
-                                if (cancelScanRequested || !proc.isAlive) break
-                                if (api.isReady()) {
-                                    ready = true
-                                    break
-                                }
-                                delay(60)
-                            }
+                    _scanProgress.value = ScanProgress(
+                        true,
+                        "${wavePrefix}TCP-фильтр ${waveTargets.size} из $totalAll...",
+                        processedTotal,
+                        totalAll,
+                        alive
+                    )
+                    onLog("info", "selector", "${wavePrefix}быстрый TCP-фильтр ${tcpNodes.size} узлов (+${udpNodes.size} UDP)")
 
-                            if (ready && !cancelScanRequested) {
-                                val sem = Semaphore(probeLimit)
-                                val ts = System.currentTimeMillis() / 1000
-                                val probeUrl = normalizeProbeUrl(settings.autoSelect.testUrl)
-                                val updates = coroutineScope {
-                                    validChunk.map { node ->
-                                        async {
-                                            sem.withPermit {
-                                                if (cancelScanRequested) return@withPermit null
-                                                val r = api.testDelay(node.id, probeUrl, 4500)
-                                                val ok = r.isSuccess
-                                                val ms = r.getOrNull()
-                                                probeRecorder?.record(node.id, probeUrl, ok, ms, "L3_scan")
-                                                val stats = metricsStore.record(node.id, ok, ms)
-                                                buildStatsUpdate(node, stats, ok, ms, settings.autoSelect.failoverThreshold, cooldownSecs, ts)
-                                            }
-                                        }
-                                    }.awaitAll().filterNotNull()
-                                }
-                                if (updates.isNotEmpty()) {
-                                    alive += updates.count { it.alive }
-                                    db.batchSaveNodeStats(updates)
+                    val tcpSem = Semaphore(tcpLimit)
+                    val tcpDone = AtomicInteger(0)
+                    val tcpAlive = AtomicInteger(0)
+
+                    val tcpResults = coroutineScope {
+                        tcpNodes.map { node ->
+                            async {
+                                tcpSem.withPermit {
+                                    if (cancelScanRequested) return@withPermit node to null
+                                    val ms = tcpPingMs(node.server, node.port)
+                                    val done = tcpDone.incrementAndGet()
+                                    if (ms != null) tcpAlive.incrementAndGet()
+                                    if (done % 50 == 0 || done == tcpNodes.size) {
+                                        _scanProgress.value = ScanProgress(
+                                            true,
+                                            "${wavePrefix}TCP $done/${tcpNodes.size} (${tcpAlive.get()} откл.)",
+                                            processedTotal,
+                                            totalAll,
+                                            alive
+                                        )
+                                    }
+                                    node to ms
                                 }
                             }
-                        } finally {
-                            activeScannerProc = null
-                            runCatching { proc.destroyForcibly() }
+                        }.awaitAll()
+                    }
+
+                    if (!cancelScanRequested) {
+                        val aliveTcp = tcpResults.filter { it.second != null }
+                            .sortedWith(compareByDescending<Pair<ProxyNode, Int?>> { it.first.alive }.thenBy { it.second!! })
+                            .map { it.first }
+                        val deadTcp = tcpResults.filter { it.second == null }.map { it.first }
+
+                        if (aliveTcp.isNotEmpty() || udpNodes.isNotEmpty()) {
+                            if (deadTcp.isNotEmpty()) {
+                                val deadUpdates = deadTcp.map { n ->
+                                    val st = metricsStore.record(n.id, false, null)
+                                    buildStatsUpdate(n, st, false, null, settings.autoSelect.failoverThreshold, cooldownSecs, now)
+                                }
+                                db.batchSaveNodeStats(deadUpdates)
+                                processedTotal += deadTcp.size
+                            }
+                            val surviving = aliveTcp + udpNodes
+                            val bySub = surviving.groupBy { it.subscriptionId }
+                            val orderedQueues = bySub.values
+                                .sortedWith(
+                                    compareByDescending<List<ProxyNode>> { grp -> grp.count { it.alive } }
+                                        .thenBy { it.size }
+                                )
+                                .map { ArrayDeque(it) }
+
+                            val rr = ArrayList<ProxyNode>(surviving.size)
+                            var addedAny = true
+                            while (addedAny) {
+                                addedAny = false
+                                for (q in orderedQueues) {
+                                    if (q.isNotEmpty()) {
+                                        rr.add(q.removeFirst())
+                                        addedAny = true
+                                    }
+                                }
+                            }
+                            candidates = rr
+                            onLog("info", "selector", "${wavePrefix}TCP отсеял ${deadTcp.size} мёртвых; тестируем ${candidates.size} через Telegram")
+                        } else {
+                            // All TCP nodes in this wave were unreachable
+                            val deadUpdates = deadTcp.map { n ->
+                                val st = metricsStore.record(n.id, false, null)
+                                buildStatsUpdate(n, st, false, null, settings.autoSelect.failoverThreshold, cooldownSecs, now)
+                            }
+                            if (deadUpdates.isNotEmpty()) db.batchSaveNodeStats(deadUpdates)
+                            processedTotal += waveTargets.size
+                            continue
                         }
                     }
                 }
-                tested += chunk.size
-                _scanProgress.value = ScanProgress(true, "Проверено $tested/$totalPhase2", tested, totalPhase2, alive)
 
-                if (!quickNotified && onQuickReady != null && (alive >= 3 || (idx >= 1 && alive >= 1))) {
-                    quickNotified = true
-                    runCatching { onQuickReady() }
+                if (cancelScanRequested) break
+
+                // Phase 2: Real sing-box Telegram URL-test on surviving candidates in this wave
+                val chunks = candidates.chunked(BATCH_SIZE)
+                for ((idx, chunk) in chunks.withIndex()) {
+                    if (cancelScanRequested) break
+                    _scanProgress.value = ScanProgress(
+                        true,
+                        "${wavePrefix}проверка $processedTotal/$totalAll (живых: $alive)",
+                        processedTotal,
+                        totalAll,
+                        alive
+                    )
+
+                    val validChunk = filterValidBatch(
+                        chunk.filter { runCatching { SingBoxConfigGen.sanitizeAndValidateOutbound(org.json.JSONObject(it.singboxOutboundJson)) != null }.getOrDefault(false) },
+                        scannerPort,
+                        secret
+                    )
+                    if (validChunk.isNotEmpty() && !cancelScanRequested) {
+                        val cfgFile = File(runtimeDir, "scanner_config.json")
+                        cfgFile.writeTextAtomically(SingBoxConfigGen.generateScannerConfig(validChunk, scannerPort, secret))
+
+                        val proc = runCatching {
+                            ProcessBuilder(singboxBin.absolutePath, "run", "-c", cfgFile.absolutePath)
+                                .directory(runtimeDir)
+                                .redirectErrorStream(true)
+                                .start()
+                        }.getOrNull()
+
+                        if (proc != null) {
+                            activeScannerProc = proc
+                            try {
+                                val api = ClashApiClient(scannerPort, secret)
+                                var ready = false
+                                for (i in 0 until 40) {
+                                    if (cancelScanRequested || !proc.isAlive) break
+                                    if (api.isReady()) {
+                                        ready = true
+                                        break
+                                    }
+                                    delay(60)
+                                }
+
+                                if (ready && !cancelScanRequested) {
+                                    val sem = Semaphore(probeLimit)
+                                    val ts = System.currentTimeMillis() / 1000
+                                    val updates = coroutineScope {
+                                        validChunk.map { node ->
+                                            async {
+                                                sem.withPermit {
+                                                    if (cancelScanRequested) return@withPermit null
+                                                    val r = api.testDelay(node.id, probeUrl, 3800)
+                                                    val ok = r.isSuccess
+                                                    val ms = r.getOrNull()
+                                                    probeRecorder?.record(node.id, probeUrl, ok, ms, "L3_scan")
+                                                    val stats = metricsStore.record(node.id, ok, ms)
+                                                    buildStatsUpdate(node, stats, ok, ms, settings.autoSelect.failoverThreshold, cooldownSecs, ts)
+                                                }
+                                            }
+                                        }.awaitAll().filterNotNull()
+                                    }
+                                    if (updates.isNotEmpty()) {
+                                        alive += updates.count { it.alive }
+                                        db.batchSaveNodeStats(updates)
+                                    }
+                                }
+                            } finally {
+                                activeScannerProc = null
+                                runCatching { proc.destroyForcibly() }
+                            }
+                        }
+                    }
+                    testedPhase2 += chunk.size
+                    processedTotal += chunk.size
+                    _scanProgress.value = ScanProgress(true, "Проверено $processedTotal/$totalAll (живых: $alive)", processedTotal, totalAll, alive)
+
+                    if (!quickNotified && onQuickReady != null && (alive >= 3 || (waveIdx == 0 && idx >= 1 && alive >= 1))) {
+                        quickNotified = true
+                        runCatching { onQuickReady() }
+                    }
+                    if (stopAfterAlive != null && alive >= stopAfterAlive) {
+                        stoppedEarly = true
+                        onLog("info", "selector", "Найдено $alive живых Telegram-узлов — прогрев завершён досрочно (просмотрено $processedTotal из $totalAll)")
+                        break
+                    }
                 }
             }
 
@@ -709,12 +781,12 @@ class AutoSelector(
                 runCatching { onQuickReady() }
             }
 
-            val phaseText = if (cancelScanRequested) {
-                "Остановлено: $alive живых из $tested"
-            } else {
-                "Готово: $alive живых из $totalAll"
+            val phaseText = when {
+                cancelScanRequested -> "Остановлено: $alive живых из $processedTotal"
+                stoppedEarly -> "Найдено $alive живых (просмотрено $processedTotal из $totalAll)"
+                else -> "Готово: $alive живых из $totalAll"
             }
-            val done = ScanProgress(false, phaseText, totalPhase2, totalPhase2, alive)
+            val done = ScanProgress(false, phaseText, processedTotal.coerceAtMost(totalAll), totalAll, alive)
             _scanProgress.value = done
             onLog("info", "selector", "Сканирование завершено: $phaseText")
             done
@@ -751,8 +823,7 @@ class AutoSelector(
         }
 
         val url1 = normalizeProbeUrl(settings.autoSelect.testUrl)
-        val url2 = settings.autoSelect.secondaryTestUrl.takeIf { it.isNotBlank() }?.let { normalizeProbeUrl(it) }
-            ?: "http://www.gstatic.com/generate_204"
+        val url2 = normalizeSecondaryProbeUrl(settings.autoSelect.secondaryTestUrl)
         val isInitFast = layer == "L1_init"
         val measured = coroutineScope {
             probeIds.map { id ->
@@ -790,10 +861,10 @@ class AutoSelector(
     }
 
     /**
-     * Verified parallel failover search inside the already-loaded config.json candidates (up to 250).
-     * Probes waves of candidates concurrently via Clash API (wave 1: top 8 backups; wave 2: next 24
-     * round-robin across subscriptions; wave 3: next 40) and returns the fastest LIVE node right now,
-     * eliminating blind switches to stale/dead standbys!
+     * Sub-second Race-to-First-Winner failover inside the loaded config.json candidates (up to 400):
+     * Races batches of 30 -> 60 -> 100 nodes in parallel against `https://api.telegram.org/` using a
+     * Channel and returns IMMEDIATELY the millisecond the first live node responds (+180ms grace to
+     * grab an even faster concurrent winner) — cancelling all remaining probes in flight!
      */
     suspend fun findVerifiedStandby(
         settings: AppSettings,
@@ -804,63 +875,31 @@ class AutoSelector(
         skippedIds: Set<String>,
         hotStandbyId: String? = null
     ): Pair<ProxyNode?, List<ProxyNode>> = withContext(Dispatchers.IO) {
-        val allNodes = db.getNodesByIds(poolIds).filter { !it.excluded && it.id != failedActiveId }
+        val now = System.currentTimeMillis() / 1000
+        val allNodes = db.getNodesByIds(poolIds).filter {
+            !it.excluded &&
+                it.id != failedActiveId &&
+                !Parsers.isNonBypassAutoNode(it, settings.autoSelect.preferredCountries)
+        }
         if (allNodes.isEmpty()) return@withContext (null to emptyList())
 
-        val checkServices = settings.autoSelect.serviceCheckEnabled &&
-            ServiceChecker.resolveSpecs(settings.autoSelect.requiredServices).isNotEmpty()
-        val now = System.currentTimeMillis() / 1000
         val url1 = normalizeProbeUrl(settings.autoSelect.testUrl)
         val cooldownSecs = settings.autoSelect.cooldownMins * 60L
-        val zeroServiceIds = if (checkServices) {
-            allNodes.filter {
-                ServiceChecker.isCachedZeroServices(it.id, settings.autoSelect.requiredServices, now)
-            }.mapTo(HashSet()) { it.id }
-        } else {
-            emptySet()
-        }
-        val passingServiceIds = if (checkServices) {
-            ServiceChecker.getCachedPassingNodeIds(settings.autoSelect.requiredServices, now)
-        } else {
-            emptySet()
-        }
+        val zeroServiceIds = allNodes.filter {
+            ServiceChecker.isCachedZeroServices(it.id, settings.autoSelect.requiredServices, now)
+        }.mapTo(HashSet()) { it.id }
+        val passingServiceIds = ServiceChecker.getCachedPassingNodeIds(settings.autoSelect.requiredServices, now)
         val subHealth = computeSubscriptionHealth(allNodes, now, passingServiceIds, zeroServiceIds)
 
         val byId = allNodes.associateBy { it.id }
         val updatedMap = byId.toMutableMap()
 
-        // 0) Sub-second Hot-Standby Fast-Path: if our pre-warmed backup has a fresh passing service report
-        //    and responds right now (<1.8s), switch immediately without running a 12-node wave scan!
-        if (hotStandbyId != null &&
-            hotStandbyId != failedActiveId &&
-            hotStandbyId in byId &&
-            hotStandbyId !in skippedIds &&
-            hotStandbyId !in zeroServiceIds
-        ) {
-            val standbyNode = byId[hotStandbyId]!!
-            val hasFreshPassingSvc = !checkServices ||
-                ServiceChecker.isCachedPassingServices(hotStandbyId, settings.autoSelect.requiredServices, now)
-            if (hasFreshPassingSvc) {
-                val quickRes = api.testDelay(hotStandbyId, url1, 1800)
-                val ok = quickRes.isSuccess
-                val ms = quickRes.getOrNull()
-                probeRecorder?.record(hotStandbyId, url1, ok, ms, "L0_hot_standby")
-                val stats = metricsStore.record(hotStandbyId, ok, ms)
-                val u = buildStatsUpdate(standbyNode, stats, ok, ms, settings.autoSelect.failoverThreshold, cooldownSecs, now)
-                db.saveNodeStats(u)
-                val nextStandby = applyUpdateToNode(standbyNode, u)
-                updatedMap[hotStandbyId] = nextStandby
-                if (ok) {
-                    val sortedAll = updatedMap.values.sortedWith(compareByDescending<ProxyNode> { it.alive }.thenBy { it.score })
-                    onLog("info", "selector", "Мгновенный горячий резерв → ${nextStandby.name} (${ms ?: 0} ms)")
-                    return@withContext (nextStandby to sortedAll)
-                }
-            }
-        }
-
         val ordered = LinkedHashSet<String>()
 
-        // 1) Preferred live backups first (non-skipped, non-cooldown, non-0/3 service relays)
+        // 1) Hot standby & ALL currently alive non-cooldown non-0/N nodes FIRST (so warm-up winners race immediately!)
+        if (hotStandbyId != null && hotStandbyId in byId && hotStandbyId !in skippedIds && hotStandbyId !in zeroServiceIds) {
+            ordered.add(hotStandbyId)
+        }
         preferredBackups
             .filter {
                 it.id != failedActiveId &&
@@ -872,13 +911,21 @@ class AutoSelector(
             }
             .forEach { ordered.add(it.id) }
 
-        // 2) Remaining non-cooldown nodes interleaved round-robin across subscriptions,
-        //    ordered by live subscription survivability health (working/3-of-3 subs first!)
+        allNodes
+            .filter {
+                it.alive &&
+                    it.id !in skippedIds &&
+                    it.id !in zeroServiceIds &&
+                    (it.cooldownUntil == null || it.cooldownUntil <= now)
+            }
+            .sortedBy { it.score }
+            .forEach { ordered.add(it.id) }
+
+        // 2) Remaining non-cooldown nodes interleaved round-robin across subscriptions by survival health
         val bySub = allNodes
-            .filter { it.id !in zeroServiceIds && (it.cooldownUntil == null || it.cooldownUntil <= now) }
+            .filter { it.id !in ordered && it.id !in zeroServiceIds && (it.cooldownUntil == null || it.cooldownUntil <= now) }
             .sortedWith(
                 compareByDescending<ProxyNode> { it.id in passingServiceIds }
-                    .thenByDescending { it.alive }
                     .thenBy { it.score }
             )
             .groupBy { it.subscriptionId }
@@ -899,115 +946,89 @@ class AutoSelector(
                 }
             }
         }
-        // 3) Cooldown & skipped nodes as fallback, and known 0/3 service nodes as absolute last resort
+        // 3) Cooldown & skipped nodes as fallback
         allNodes.filter { it.id !in zeroServiceIds && it.id !in ordered && it.id !in skippedIds }.forEach { ordered.add(it.id) }
-        allNodes.filter { it.id in skippedIds && it.id !in zeroServiceIds }.forEach { ordered.add(it.id) }
-        allNodes.filter { it.id in zeroServiceIds }.forEach { ordered.add(it.id) }
+        allNodes.filter { it.id in skippedIds && it.id !in zeroServiceIds && it.id !in ordered }.forEach { ordered.add(it.id) }
 
         val candidateQueue = ordered.toList()
-        val waves = listOf(0 until 12, 12 until 36, 36 until 68)
-        val startedAtMs = System.currentTimeMillis()
+        val batches = listOf(0 until 30, 30 until 90, 90 until 190)
 
-        var bestPartialWinner: Pair<ProxyNode, dev.pulsevpn.android.model.NodeServiceReport>? = null
-
-        for (wave in waves) {
-            // Hard 15-second total failover budget so UI/tunnel never stalls for 45+ seconds
-            // while still allowing Wave 2/3 when Wave 1 hits only 0/3 relays
-            if (System.currentTimeMillis() - startedAtMs >= 15_000L) break
-            val slice = candidateQueue.subList(wave.first.coerceAtMost(candidateQueue.size), (wave.last + 1).coerceAtMost(candidateQueue.size))
+        for (batch in batches) {
+            if (batch.first >= candidateQueue.size) break
+            val slice = candidateQueue.subList(batch.first, (batch.last + 1).coerceAtMost(candidateQueue.size))
             if (slice.isEmpty()) break
 
-            // Single-URL high-concurrency wave probe (2200ms) -> 3x faster than double-URL 4.2s per dead node!
-            // Live winners are immediately verified against real services (YouTube/Telegram/TikTok) right below.
-            val sem = Semaphore(20)
-            val measured = coroutineScope {
-                slice.map { id ->
-                    async {
-                        sem.withPermit {
-                            Triple(id, url1, api.testDelay(id, url1, 2200))
+            val winnerChannel = Channel<Pair<String, Int>>(Channel.UNLIMITED)
+            val failedIds = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val sem = Semaphore(30)
+            val batchJob = SupervisorJob()
+            val batchScope = kotlinx.coroutines.CoroutineScope(Dispatchers.IO + batchJob)
+
+            for (id in slice) {
+                batchScope.launch {
+                    sem.withPermit {
+                        val res = api.testDelay(id, url1, 2_800)
+                        val ms = res.getOrNull()
+                        if (ms != null) {
+                            winnerChannel.trySend(id to ms)
+                        } else {
+                            failedIds.add(id)
                         }
                     }
-                }.awaitAll()
+                }
             }
+
+            // Wait up to 3.0s for the VERY FIRST winner, then collect any faster concurrent arrivals for 180ms!
+            val firstWin = withTimeoutOrNull(3_000L) { winnerChannel.receive() }
+            val winners = mutableListOf<Pair<String, Int>>()
+            if (firstWin != null) {
+                winners.add(firstWin)
+                val graceDeadline = System.currentTimeMillis() + 180L
+                while (true) {
+                    val rem = graceDeadline - System.currentTimeMillis()
+                    if (rem <= 0L) break
+                    val more = withTimeoutOrNull(rem) { winnerChannel.receive() } ?: break
+                    winners.add(more)
+                }
+            }
+            // Cancel all remaining slow/dead probes in this batch immediately!
+            batchScope.cancel()
+            winnerChannel.close()
 
             val batchUpdates = mutableListOf<PulseDb.NodeStatsUpdate>()
-            val liveWave = mutableListOf<ProxyNode>()
-            for ((id, usedUrl, res) in measured) {
+            for ((id, ms) in winners) {
                 val node = updatedMap[id] ?: continue
-                val ok = res.isSuccess
-                val ms = res.getOrNull()
-                probeRecorder?.record(id, usedUrl, ok, ms, "L0_verified_failover")
-                val stats = metricsStore.record(id, ok, ms)
-                val u = buildStatsUpdate(node, stats, ok, ms, settings.autoSelect.failoverThreshold, cooldownSecs, now)
+                probeRecorder?.record(id, url1, true, ms, "L0_race_failover")
+                val stats = metricsStore.record(id, true, ms)
+                val u = buildStatsUpdate(node, stats, true, ms, settings.autoSelect.failoverThreshold, cooldownSecs, now)
                 batchUpdates.add(u)
-                val next = applyUpdateToNode(node, u)
-                updatedMap[id] = next
-                if (ok) liveWave.add(next)
+                updatedMap[id] = applyUpdateToNode(node, u)
             }
-            db.batchSaveNodeStats(batchUpdates)
+            val failedSnap = synchronized(failedIds) { failedIds.toList() }
+            for (id in failedSnap) {
+                val node = updatedMap[id] ?: continue
+                probeRecorder?.record(id, url1, false, null, "L0_race_failover")
+                val stats = metricsStore.record(id, false, null)
+                val u = buildStatsUpdate(node, stats, false, null, settings.autoSelect.failoverThreshold, cooldownSecs, now)
+                batchUpdates.add(u)
+                updatedMap[id] = applyUpdateToNode(node, u)
+            }
+            if (batchUpdates.isNotEmpty()) {
+                db.batchSaveNodeStats(batchUpdates)
+            }
 
-            if (liveWave.isNotEmpty()) {
+            val bestWin = winners.minByOrNull { it.second }
+            if (bestWin != null) {
+                val winnerNode = updatedMap[bestWin.first]
                 val sortedAll = updatedMap.values.sortedWith(compareByDescending<ProxyNode> { it.alive }.thenBy { it.score })
-                if (!checkServices) {
-                    val winner = liveWave.minByOrNull { it.latencyMs ?: Int.MAX_VALUE }
-                    return@withContext (winner to sortedAll)
-                }
-
-                // Verify top 5 fastest live candidates in this wave against required services (pushing cached 0/3 last)
-                val topCandidates = liveWave
-                    .sortedWith(
-                        compareBy<ProxyNode> {
-                            if (ServiceChecker.isCachedZeroServices(it.id, settings.autoSelect.requiredServices, now)) 1 else 0
-                        }.thenBy { it.latencyMs ?: Int.MAX_VALUE }
-                    )
-                    .take(5)
-                val reports = coroutineScope {
-                    topCandidates.map { cand ->
-                        async {
-                            cand to ServiceChecker.checkNodeViaClashApi(
-                                api = api,
-                                nodeId = cand.id,
-                                serviceIds = settings.autoSelect.requiredServices
-                            )
-                        }
-                    }.awaitAll()
-                }
-                val bestReport = ServiceChecker.pickBestByServiceReports(reports.map { it.second })
-                val bestPair = reports.firstOrNull { it.first.id == bestReport?.nodeId }
-                if (bestPair != null) {
-                    if (bestPair.second.allOk) {
-                        val labels = bestPair.second.results.joinToString("/") { it.label }
-                        onLog("info", "selector", "Сервисы ОК ($labels) на ${bestPair.first.name} (${bestPair.second.avgLatencyMs ?: bestPair.first.latencyMs ?: 0} ms)")
-                        return@withContext (bestPair.first to sortedAll)
-                    }
-                    // If a candidate passed >= 2 services (or majority), use it immediately rather than stalling 15s on more waves!
-                    val majorityOk = bestPair.second.passedCount * 2 >= bestPair.second.results.size && bestPair.second.passedCount > 0
-                    val curBest = bestPartialWinner
-                    val candBetter = curBest == null ||
-                        bestPair.second.passedCount > curBest.second.passedCount ||
-                        (bestPair.second.passedCount == curBest.second.passedCount &&
-                            (bestPair.first.latencyMs ?: Int.MAX_VALUE) < (curBest.first.latencyMs ?: Int.MAX_VALUE))
-                    if (candBetter) {
-                        bestPartialWinner = bestPair
-                    }
-                    if (majorityOk) {
-                        onLog("info", "selector", "Выбрана живая нода ${bestPair.first.name} (${bestPair.second.passedCount}/${bestPair.second.results.size} сервисов)")
-                        return@withContext (bestPair.first to sortedAll)
-                    }
+                if (winnerNode != null) {
+                    onLog("info", "selector", "Telegram ОК на ${winnerNode.name} (${bestWin.second} ms)")
+                    return@withContext (winnerNode to sortedAll)
                 }
             }
         }
 
         val sortedAll = updatedMap.values.sortedWith(compareByDescending<ProxyNode> { it.alive }.thenBy { it.score })
-        if (bestPartialWinner != null) {
-            val (n, rep) = bestPartialWinner!!
-            if (rep.passedCount > 0) {
-                onLog("warn", "selector", "Частичное совпадение сервисов (${rep.passedCount}/${rep.results.size}) на ${n.name}")
-            } else {
-                onLog("warn", "selector", "Живая нода без ответа сервисов (0/${rep.results.size}) на ${n.name}")
-            }
-            return@withContext (n to sortedAll)
-        }
         null to sortedAll
     }
 

@@ -229,15 +229,59 @@ class AutoSelectorTest {
     }
 
     @Test
-    fun `normalizeProbeUrl converts legacy https generate_204 to http`() {
+    fun `normalizeProbeUrl upgrades legacy connectivity URLs to Telegram and secondary to YouTube`() {
         assertEquals(
-            "http://cp.cloudflare.com/generate_204",
+            "https://api.telegram.org/",
             AutoSelector.normalizeProbeUrl("https://cp.cloudflare.com/generate_204")
         )
         assertEquals(
-            "http://www.gstatic.com/generate_204",
+            "https://api.telegram.org/",
+            AutoSelector.normalizeProbeUrl("http://cp.cloudflare.com/generate_204")
+        )
+        assertEquals(
+            "https://api.telegram.org/",
             AutoSelector.normalizeProbeUrl("https://www.gstatic.com/generate_204")
         )
+        assertEquals(
+            "https://custom.example/probe",
+            AutoSelector.normalizeProbeUrl("https://custom.example/probe")
+        )
+        assertEquals(
+            "https://www.youtube.com/generate_204",
+            AutoSelector.normalizeSecondaryProbeUrl("http://www.gstatic.com/generate_204")
+        )
+        assertEquals(
+            "https://www.youtube.com/generate_204",
+            AutoSelector.normalizeSecondaryProbeUrl("")
+        )
+    }
+
+    @Test
+    fun `isNonBypassAutoNode filters RU bank relays and YT-TG broken nodes while keeping cascades`() {
+        val brokenRu = node("n_ru_bad", alive = true, score = 50f).copy(
+            name = "🇷🇺+1093ms+·+YT✕+TG✕+GPT✕+GEM✓",
+            countryCode = "RU"
+        )
+        val bankRelay = node("n_bank", alive = true, score = 40f).copy(
+            name = "❤️‍🩹 Резервный доступ (банки)",
+            countryCode = "RU"
+        )
+        val cascadeRu = node("n_cascade", alive = true, score = 60f).copy(
+            name = "🇷🇺→🇳🇱 Нидерланды | 🔗 Каскад [#РКП]",
+            countryCode = "RU"
+        )
+        val normalDe = node("n_de", alive = true, score = 70f).copy(
+            name = "🇩🇪 Германия 01",
+            countryCode = "DE"
+        )
+        val pinnedRu = brokenRu.copy(pinned = true)
+
+        assertTrue(dev.pulsevpn.android.data.Parsers.isNonBypassAutoNode(brokenRu, emptyList()))
+        assertTrue(dev.pulsevpn.android.data.Parsers.isNonBypassAutoNode(bankRelay, emptyList()))
+        assertFalse(dev.pulsevpn.android.data.Parsers.isNonBypassAutoNode(cascadeRu, emptyList()))
+        assertFalse(dev.pulsevpn.android.data.Parsers.isNonBypassAutoNode(normalDe, emptyList()))
+        assertFalse(dev.pulsevpn.android.data.Parsers.isNonBypassAutoNode(pinnedRu, emptyList()))
+        assertFalse(dev.pulsevpn.android.data.Parsers.isNonBypassAutoNode(brokenRu.copy(name = "🇷🇺 Москва"), listOf("RU")))
     }
 
     @Test

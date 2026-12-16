@@ -103,9 +103,9 @@ data class ProxyNode(
 @Serializable
 data class AutoSelectSettings(
     val poolSize: Int = 35,
-    val candidatePoolSize: Int = 250,
-    val testUrl: String = "http://cp.cloudflare.com/generate_204",
-    val secondaryTestUrl: String = "http://www.gstatic.com/generate_204",
+    val candidatePoolSize: Int = 400,
+    val testUrl: String = "https://api.telegram.org/",
+    val secondaryTestUrl: String = "https://www.youtube.com/generate_204",
     val checkIntervalSecs: Int = 30,
     val hysteresisMs: Int = 80,
     val hysteresisStreak: Int = 3,
@@ -113,12 +113,13 @@ data class AutoSelectSettings(
     val cooldownMins: Int = 10,
     val pauseOnScreenOff: Boolean = true,
     val serviceCheckEnabled: Boolean = true,
-    val requiredServices: List<String> = listOf("youtube", "telegram", "tiktok"),
+    val requiredServices: List<String> = listOf("telegram", "youtube", "tiktok"),
     val preferredCountries: List<String> = emptyList(),
     val excludedCountries: List<String> = emptyList(),
     val excludedKeywords: List<String> = listOf(
         "expire", "traffic", "reset", "remaining",
-        "истекает", "осталось", "трафик", "баланс"
+        "истекает", "осталось", "трафик", "баланс",
+        "резервный доступ", "банки", "yt✕", "tg✕", "yt✗", "tg✗"
     )
 )
 
@@ -172,10 +173,10 @@ data class AppSettings(
         }
         val safeTestUrl = autoSelect.testUrl.trim().takeIf {
             it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
-        } ?: "http://cp.cloudflare.com/generate_204"
+        } ?: "https://api.telegram.org/"
         val safeSecondaryUrl = autoSelect.secondaryTestUrl.trim().takeIf {
             it.isEmpty() || it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
-        } ?: "http://www.gstatic.com/generate_204"
+        } ?: "https://www.youtube.com/generate_204"
 
         return copy(
             mixedPort = safeMixedPort,

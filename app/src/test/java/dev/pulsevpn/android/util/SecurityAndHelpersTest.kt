@@ -80,7 +80,7 @@ class SecurityAndHelpersTest {
         assertEquals(10, safe.autoSelect.checkIntervalSecs)
         assertEquals(10, safe.autoSelect.hysteresisStreak)
         assertEquals(1, safe.autoSelect.failoverThreshold)
-        assertEquals("http://cp.cloudflare.com/generate_204", safe.autoSelect.testUrl)
+        assertEquals("https://api.telegram.org/", safe.autoSelect.testUrl)
     }
 
     @Test

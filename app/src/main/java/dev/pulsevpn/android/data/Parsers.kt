@@ -1031,6 +1031,18 @@ object Parsers {
 
     private val legacyOverbroadKeywords = setOf("t.me", "telegram", "канал", "подпис", "website")
     private val dummyInfoHosts = setOf("127.0.0.1", "0.0.0.0", "localhost", "::1", "example.com")
+    private val nonBypassAutoKeywords = listOf(
+        "резервный доступ",
+        "банки",
+        "yt✕",
+        "tg✕",
+        "yt✗",
+        "tg✗",
+        "yt❌",
+        "tg❌",
+        "no yt",
+        "no tg"
+    )
 
     fun isExcludedOrInfoNode(
         node: ProxyNode,
@@ -1044,6 +1056,23 @@ object Parsers {
         if (effectiveKeywords.any { kw -> kw.isNotBlank() && lower.contains(kw.lowercase()) }) return true
         if (node.countryCode != null && excludedCountries.any { it.equals(node.countryCode, ignoreCase = true) }) {
             return true
+        }
+        return false
+    }
+
+    /**
+     * Filters out non-bypass Russian exit nodes (like `🇷🇺 YT✕ TG✕` or `❤️‍🩹 Резервный доступ (банки)`)
+     * from autopilot selection unless the user explicitly added "RU" to `preferredCountries` or pinned the node.
+     * Note: real Russian-entry cascade nodes (`Каскад` / `Cascade` / `Relay`) are KEPT!
+     */
+    fun isNonBypassAutoNode(node: ProxyNode, preferredCountries: List<String>): Boolean {
+        if (node.pinned) return false
+        val lower = node.name.lowercase()
+        if (nonBypassAutoKeywords.any { lower.contains(it) }) return true
+        val wantsRu = preferredCountries.any { it.equals("RU", ignoreCase = true) }
+        if (!wantsRu && node.countryCode.equals("RU", ignoreCase = true)) {
+            val isCascade = lower.contains("каскад") || lower.contains("cascade") || lower.contains("relay") || lower.contains("→")
+            if (!isCascade) return true
         }
         return false
     }
